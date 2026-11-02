@@ -81,11 +81,15 @@ async function collect() {
     await cdp.send('Fetch.enable', { patterns: [{ resourceType: 'Media', requestStage: 'Request' }] }, session).catch(() => {});
     // Block media payloads, not unknown domains or HTML/API metadata.
     await cdp.send('Network.setBlockedURLs', { urls: ['*.mp4*','*.m4v*','*.webm*','*.m3u8*','*.mpd*','*.m4a*','*.mp3*','*.mov*'] }, session).catch(() => {});
-    await cdp.send('Page.navigate', { url: targetUrl }, session, 3500);
+    // CDP navigation command timeouts do not necessarily cancel navigation.
+    // Continue looking for the page, but only within the helper's hard deadline.
+    await cdp.send('Page.navigate', { url: targetUrl }, session, 3500).catch((error) => {
+      if (!/timeout/.test(String(error?.message || ''))) throw error;
+    });
     let action = 'none';
     let html = '';
-    for (let i = 0; i < 9; i += 1) {
-      await sleep(i === 0 ? 450 : 400);
+    for (let i = 0; i < 12; i += 1) {
+      await sleep(i === 0 ? 400 : 450);
       const evaluated = await cdp.send('Runtime.evaluate', { expression: EVALUATE_PAGE, returnByValue: true }, session, 2500).catch(() => null);
       const value = evaluated?.result?.value || {};
       action = value.action || 'none';

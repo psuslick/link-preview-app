@@ -1,4 +1,4 @@
-# Link Preview App — complete v2.8.3 source tree
+# Link Preview App — complete v2.8.4 source tree
 
 This is the **complete application source tree**, assembled from the supplied
 `link-preview-app.zip` and the v2.7.6 source, followed by the v2.7.7, v2.7.8 and v2.7.9 preview improvements, v2.8.0 workspace recovery, and v2.8.1 full same-site recovery. The Git history (`.git/`) and
@@ -220,3 +220,20 @@ search requests, or external telemetry are introduced by this feature.
 If an image candidate was reported but failed to load, the grid may initially
 show the card until all candidates have been attempted. This keeps lazy-loaded
 images working correctly without issuing new requests just to evaluate a filter.
+
+## v2.8.4 — stronger generic preview and Finder evidence
+
+- The passive browser can recognize poster URLs on player images even while
+  the browser's bulk image loading is disabled. The existing safe image proxy
+  separately retrieves candidate thumbnails within its current limits.
+- Slow DevTools navigation no longer prevents a bounded inspection from reading
+  a page that continues loading. The headless fallback has a slightly longer
+  timeout; browser concurrency and network limits remain unchanged.
+- Similar Video Finder no longer considers generic player/CDN path segments
+  (such as stream/master/quality labels) proof that two videos are the same.
+  Verified distinctive titles and identifiers carry more weight, while raw
+  leads from unfamiliar hosts remain visible without filtering.
+- Public site names are neither embedded nor sent to a monitoring service.
+  Manual site verification and access controls remain the website's normal flow.
+- No host-mapped writes, persistent diagnostic logging, extra dependency,
+  bootstrap, or launcher changes are required.

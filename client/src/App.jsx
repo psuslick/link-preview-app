@@ -21,6 +21,7 @@ import { shouldContinueHostProbes } from "./preview-batch-policy.js";
 import { buildSafePreviewDiagnosticReport } from "./safe-preview-diagnostics.js";
 import { pendingSiteRecoveryItems, siteRecoveryDelayMs, recoveryFailureCount } from "./site-recovery-policy.js";
 import { filterPreviewsByThumbnail, thumbnailCandidates, thumbnailSourceKey } from "./preview-visibility.js";
+import { finderVisibleGroups } from "./finder-visual-rank.js";
 
 const CLIENT_CONCURRENCY = 4;
 const BROWSER_FALLBACK_CONCURRENCY = 1;
@@ -1602,9 +1603,9 @@ function App() {
                         </span>
                       </div>
 
-                      {job.results.length ? (
+                      {finderVisibleGroups(job).primary.length ? (
                         <div className="alternate-results">
-                          {job.results.map((candidate) => (
+                          {finderVisibleGroups(job).primary.map((candidate) => (
                             <FinderResult
                               key={candidate.url}
                               job={job}
@@ -1620,12 +1621,12 @@ function App() {
                         <div className="alternate-empty"><strong>No subject-related candidates ranked yet</strong><p>Low-relevance inspected results and Raw discovered results remain available below, so nothing is silently discarded.</p></div>
                       )}
 
-                      {(job.lowRelevanceResults || []).length > 0 && (
+                      {finderVisibleGroups(job).secondary.length > 0 && (
                         <details className="raw-discovery low-relevance-results">
-                          <summary>Low-relevance inspected results ({job.lowRelevanceResults.length})</summary>
-                          <p>These URLs were real search results and were inspected, but they did not share enough subject/title/media evidence to appear in the primary list. They are retained for transparency and renamed-mirror edge cases.</p>
+                          <summary>Low-relevance inspected results ({finderVisibleGroups(job).secondary.length})</summary>
+                          <p>These URLs were inspected but lack enough independent identity evidence to appear in the primary list. A visual confirmation promotes a candidate above; all other leads remain available.</p>
                           <div className="alternate-results">
-                            {job.lowRelevanceResults.map((candidate) => (
+                            {finderVisibleGroups(job).secondary.map((candidate) => (
                               <FinderResult
                                 key={`low-${candidate.url}`}
                                 job={job}

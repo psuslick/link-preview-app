@@ -24,12 +24,21 @@ export const BROWSER_POSTER_SNAPSHOT = String.raw`(() => {
   for (const img of [...document.querySelectorAll('img')].slice(0, 100)) {
     const parent = img.closest('[class],[id]');
     const context = [img.id, img.className, img.alt, parent?.className, parent?.id].map(x => typeof x === 'string' ? x : '').join(' ');
-    const candidate = img.currentSrc || img.src || img.getAttribute('data-src');
+    const lazyCandidate = img.getAttribute?.('data-poster') || img.getAttribute?.('data-src') ||
+      img.getAttribute?.('data-original') || img.getAttribute?.('data-lazy-src');
+    // If the browser suppresses image loading, currentSrc may be a placeholder.
+    const candidate = img.complete && img.naturalWidth >= 100
+      ? (img.currentSrc || lazyCandidate || img.src)
+      : (lazyCandidate || img.currentSrc || img.src);
     const rect = img.getBoundingClientRect();
     if (rect.width < 120 || rect.height < 70) continue;
-    if (!cues.test(context) && !imageTypes.test(candidate || '')) continue;
-    if (!img.complete || img.naturalWidth < 100) continue;
-    add(candidate);
+    const playerContext = cues.test(context);
+    if (!playerContext && !imageTypes.test(candidate || '')) continue;
+    // Headless metadata inspection deliberately disables general image downloads.
+    // That can leave naturalWidth=0 even when JS has already populated a valid
+    // poster URL. Return the candidate for the separately bounded image proxy.
+    if (img.complete && img.naturalWidth >= 100) add(candidate);
+    else if (playerContext && candidate) add(candidate);
   }
   // Many players display a cover as CSS, not a serialized DOM attribute.
   for (const el of [...document.querySelectorAll('[class],[id],[style]')].slice(0, 120)) {

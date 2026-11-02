@@ -17,7 +17,7 @@ import { isBlockedAddress } from "./public-network-policy.js";
 import { checkLocalApiAccess } from "./local-api-access.js";
 import { WorkspaceRamStore } from "./workspace-ram-store.js";
 import { imageRefererStrategies } from "./image-referer-policy.js";
-import { evaluateCandidateEvidence } from "./finder-relevance.js";
+import { evaluateCandidateEvidence, isDistinctMediaIdentity, distinctiveTitleTokens } from "./finder-relevance.js";
 import { headHasThumbnailMetadata, isGenericGateTitle, isManualVerificationPage, shouldFetchFullHtml } from "./preview-pass-policy.js";
 import { inlinePosterUrls } from "./script-poster-policy.js";
 import { passiveBrowserNeeded, outboundRequestSpacingMs } from "./preview-runtime-policy.js";
@@ -77,7 +77,7 @@ const HOST_REACHABILITY_TIMEOUT_MS = 6000;
 // Browser fallback is deliberately much narrower than metadata fetching.
 const BROWSER_FALLBACK_LIMIT = 1;
 const BROWSER_PROXY_NETWORK_LIMIT = 3;
-const BROWSER_FALLBACK_TIMEOUT_MS = 10_000;
+const BROWSER_FALLBACK_TIMEOUT_MS = 15_000;
 const BROWSER_CHALLENGE_COOLDOWN_MS = 10 * 60 * 1000;
 const BROWSER_DOM_LIMIT_BYTES = 2 * 1024 * 1024;
 const BROWSER_HTTP_RESOURCE_LIMIT_BYTES = 4 * 1024 * 1024;
@@ -2762,8 +2762,8 @@ function evidenceOverlap(sourceSignals, candidateSignals) {
   const candidateIds = (candidateSignals?.ids || []).map(normalizeSignal);
   const candidateFiles = (candidateSignals?.filenames || []).map(normalizeSignal);
   const candidateHosts = new Set((candidateSignals?.mediaUrls || []).map(discoveryHost).filter(Boolean));
-  const matchedIds = candidateIds.filter((value) => sourceIds.has(value));
-  const matchedFilenames = candidateFiles.filter((value) => sourceFiles.has(value));
+  const matchedIds = candidateIds.filter((value) => sourceIds.has(value) && isDistinctMediaIdentity(value));
+  const matchedFilenames = candidateFiles.filter((value) => sourceFiles.has(value) && isDistinctMediaIdentity(value));
   let sharedMediaHost = false;
   for (const host of candidateHosts) if (sourceHosts.has(host)) sharedMediaHost = true;
   const score = Math.min(45, matchedIds.length * 25 + matchedFilenames.length * 22 + (sharedMediaHost ? 6 : 0));
@@ -2832,14 +2832,21 @@ function buildDiscoveryQueries(source, signals, transcript, privacy = DEFAULT_PR
   // Subject-first queries. These are deliberately evaluated before raw identifiers so
   // the visible candidate set remains about the same video/topic rather than arbitrary
   // pages that happen to share an opaque ID.
-  if (privacy.searchTitleUploader && source?.urlClues?.slugPhrase) {
-    add("url-slug", quote(source.urlClues.slugPhrase), 0.97, source.urlClues.slugPhrase);
-  }
-  if (privacy.searchTitleUploader && title) {
+  const titleTerms = distinctiveTitleTokens(title);
+  if (privacy.searchTitleUploader && titleTerms.length >= 2) {
     add("title-exact", quote(title), 1.0, title);
+    // An exact title may have been renamed or extended on mirror sites.
+    // A shorter unquoted subject search broadens recall without adding a
+    // provider allowlist or suppressing any search result.
+    const core = titleTerms.slice(0, 6).join(" ");
+    if (core.toLowerCase() !== title.toLowerCase()) add("title-core", core, 0.94, core);
     if (anchorPhrase && anchorPhrase.toLowerCase() !== title.toLowerCase()) add("subject-anchor", anchorPhrase, 0.94, anchorPhrase);
     if (uploader) add("uploader-title", `${quote(uploader)} ${quote(title)}`, 0.96, uploader);
-    add("longer-title", `${quote(title)} full complete extended uncut longer`, 0.90, title);
+    add("longer-title", `${quote(title)} full`, 0.90, title);
+    add("longer-core", `${core} extended`, 0.88, core);
+  }
+  if (privacy.searchTitleUploader && source?.urlClues?.slugPhrase) {
+    add("url-slug", quote(source.urlClues.slugPhrase), 0.92, source.urlClues.slugPhrase);
   }
   if (privacy.searchTranscript && transcript?.phrase) {
     const transcriptShort = distinctivePhrase(transcript.phrase, 7) || transcript.phrase;
@@ -2881,8 +2888,8 @@ function buildDiscoveryQueries(source, signals, transcript, privacy = DEFAULT_PR
   } catch {}
 
   const familyOrder = [
-    "url-slug", "title-exact", "uploader-title", "subject-anchor", "transcript", "transcript-subject",
-    "description", "description-subject", "longer-title", "media-id-subject", "media-filename-subject",
+    "title-exact", "title-core", "uploader-title", "url-slug", "subject-anchor", "transcript", "transcript-subject",
+    "description", "description-subject", "longer-title", "longer-core", "media-id-subject", "media-filename-subject",
     "media-id", "media-filename", "url-path-subject", "url-fallback"
   ];
   return queries
@@ -3390,7 +3397,7 @@ app.get("/api/network-status", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
-    version: "2.8.3",
+    version: "2.8.4",
     limits: {
       globalNetwork: GLOBAL_NETWORK_LIMIT,
       perHostNetwork: PER_HOST_NETWORK_LIMIT,
@@ -3600,7 +3607,7 @@ app.get("/api/preview", previewHandler);
 app.post("/api/preview", previewHandler);
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Video preview engine v2.8.3 listening on http://127.0.0.1:${PORT}`);
+  console.log(`Video preview engine v2.8.4 listening on http://127.0.0.1:${PORT}`);
   console.log(`Network limits: ${GLOBAL_NETWORK_LIMIT} global / ${PER_HOST_NETWORK_LIMIT} per host.`);
   console.log(`DNS governor: ${DNS_BASE_RATE_PER_SECOND}/s base, ${DNS_MAX_RATE_PER_SECOND}/s max, burst ${DNS_BURST}, ${DNS_CACHE_TTL_MS / 1000}s validated cache.`);
   console.log(`Edge fallback: ${BROWSER_FALLBACK_LIMIT} isolated helper worker; helper proxy limit ${BROWSER_PROXY_NETWORK_LIMIT}.`);
