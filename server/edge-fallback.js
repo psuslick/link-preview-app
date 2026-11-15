@@ -317,12 +317,22 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
       const candidate = Number(contents.split(/\r?\n/)[0]);
       if (Number.isInteger(candidate) && candidate > 1023 && candidate <= 65535) { port = candidate; break; }
     }
-    if (!port) return null;
+    if (!port) return { ok: false, error: 'debugger_not_ready', stage: 'browser_launch' };
     const result = await new Promise((resolve) => {
+      let lastStage = 'worker_start';
       worker = spawn(process.execPath, [
         path.join(path.dirname(fileURLToPath(import.meta.url)), "edge-headless-cdp.js"),
         targetUrl, String(port), String(DOM_LIMIT_BYTES)
-      ], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+      ], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      // The worker emits only a bounded set of fixed stage tokens, never content.
+      let stageBuffer = '';
+      worker.stderr.on('data', (chunk) => {
+        stageBuffer = (stageBuffer + chunk.toString('utf8')).slice(-256);
+        for (const line of stageBuffer.split(/\r?\n/)) {
+          const match = /^LP_STAGE:([a-z_]+)$/.exec(line.trim());
+          if (match && new Set(['worker_start','debugger_connect','target_attach','navigation','poster_wait','consent_interaction','manual_required','poster_detected','scan_complete']).has(match[1])) lastStage = match[1];
+        }
+      });
       const chunks = [];
       let bytes = 0;
       let settled = false;
@@ -332,24 +342,24 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
         clearTimeout(timer);
         resolve(answer);
       };
-      const timer = setTimeout(() => { try { worker.kill(); } catch {} finish({ ok: false, error: "passive_browser_timeout" }); }, EDGE_TIMEOUT_MS);
+      const timer = setTimeout(() => { try { worker.kill(); } catch {} finish({ ok: false, error: "passive_browser_timeout", stage: lastStage }); }, EDGE_TIMEOUT_MS);
       worker.stdout.on("data", (chunk) => {
         bytes += chunk.length;
         if (bytes > DOM_LIMIT_BYTES + 4096) {
           try { worker.kill(); } catch {}
-          finish({ ok: false, error: "passive_browser_output_too_large" });
+          finish({ ok: false, error: "passive_browser_output_too_large", stage: lastStage });
         } else chunks.push(chunk);
       });
-      worker.once("error", () => finish({ ok: false, error: "passive_browser_worker_error" }));
+      worker.once("error", () => finish({ ok: false, error: "passive_browser_worker_error", stage: lastStage }));
       worker.once("close", () => {
-        try { finish(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); }
-        catch { finish({ ok: false, error: "passive_browser_bad_output" }); }
+        try { finish({ ...JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"), stage: lastStage }); }
+        catch { finish({ ok: false, error: "passive_browser_bad_output", stage: lastStage }); }
       });
     });
-    if (!result?.ok) return { ok: false, error: result?.error || "passive_browser_failed" };
+    if (!result?.ok) return { ok: false, error: result?.error || "passive_browser_failed", stage: result?.stage || 'worker_start' };
     const challenge = detectChallengePage(result.html);
-    if (challenge) return { ok: false, error: "edge_challenge_page", challenge: true, challengeTitle: challenge.title, challengeProvider: challenge.provider };
-    return { ok: true, html: result.html, passiveConsent: true };
+    if (challenge) return { ok: false, error: "edge_challenge_page", challenge: true, challengeTitle: challenge.title, challengeProvider: challenge.provider, stage: result.stage };
+    return { ok: true, html: result.html, passiveConsent: true, stage: result.stage };
   } finally {
     if (worker && worker.exitCode === null) { try { worker.kill(); } catch {} }
     await killTree(browser).catch(() => {});
@@ -359,7 +369,7 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
 async function run() {
   validateUrl(targetUrl);
   const edgePath = await findEdgeExecutable();
-  if (!edgePath) return { ok: false, error: "edge_fallback_unavailable" };
+  if (!edgePath) return { ok: false, error: "edge_fallback_unavailable", stage: 'browser_launch' };
 
   const proxy = await startSafetyProxy();
   let profileDir = null;
@@ -410,7 +420,7 @@ async function run() {
       };
       const timer = setTimeout(async () => {
         await killTree(edge);
-        finish({ ok: false, error: "edge_fallback_timeout" });
+        finish({ ok: false, error: "edge_fallback_timeout", stage: 'legacy_dump' });
       }, EDGE_TIMEOUT_MS);
 
       edge.stdout.on("data", (chunk) => {

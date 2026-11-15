@@ -9,6 +9,12 @@ const debugPort = Number(rawPort);
 const domLimit = Math.max(256 * 1024, Number(rawLimit) || 2 * 1024 * 1024);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Fixed-category progress only: no target URLs, hostnames or page content.
+let browserStage = 'worker_start';
+function stage(value) {
+  browserStage = value;
+  process.stderr.write(`LP_STAGE:${value}\n`);
+}
 
 async function cdpSocket() {
   const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, { signal: AbortSignal.timeout(2000) });
@@ -67,9 +73,11 @@ async function cdpSocket() {
 
 async function collect() {
   if (!/^https?:\/\//i.test(targetUrl || '') || !Number.isInteger(debugPort) || debugPort <= 1023) throw new Error('invalid_arguments');
+  stage('debugger_connect');
   const cdp = await cdpSocket();
   let targetId = null;
   try {
+    stage('target_attach');
     const created = await cdp.send('Target.createTarget', { url: 'about:blank', background: true });
     targetId = created.targetId;
     const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
@@ -83,9 +91,11 @@ async function collect() {
     await cdp.send('Network.setBlockedURLs', { urls: ['*.mp4*','*.m4v*','*.webm*','*.m3u8*','*.mpd*','*.m4a*','*.mp3*','*.mov*'] }, session).catch(() => {});
     // CDP navigation command timeouts do not necessarily cancel navigation.
     // Continue looking for the page, but only within the helper's hard deadline.
+    stage('navigation');
     await cdp.send('Page.navigate', { url: targetUrl }, session, 3500).catch((error) => {
       if (!/timeout/.test(String(error?.message || ''))) throw error;
     });
+    stage('poster_wait');
     let action = 'none';
     let html = '';
     for (let i = 0; i < 12; i += 1) {
@@ -93,17 +103,18 @@ async function collect() {
       const evaluated = await cdp.send('Runtime.evaluate', { expression: EVALUATE_PAGE, returnByValue: true }, session, 2500).catch(() => null);
       const value = evaluated?.result?.value || {};
       action = value.action || 'none';
-      if (action === 'clicked_cookie_control') { await sleep(500); continue; }
+      if (action === 'clicked_cookie_control') { stage('consent_interaction'); await sleep(500); stage('poster_wait'); continue; }
       html = appendLivePosterHints(value.html, value.posterHints);
-      if (action === 'manual_required') break;
+      if (action === 'manual_required') { stage('manual_required'); break; }
       // DOM completion is not evidence that the player initialized. Continue
       // the bounded inspection until a real poster hint appears (or the budget
       // expires); many sites populate video metadata after DOMContentLoaded.
-      if (shouldStopPassiveScan({ html, iteration: i, action })) break;
+      if (shouldStopPassiveScan({ html, iteration: i, action })) { stage('poster_detected'); break; }
     }
     if (!html) throw new Error('empty_browser_dom');
     if (Buffer.byteLength(html) > domLimit) throw new Error('browser_dom_too_large');
-    return { ok: true, html, consentHandling: action === 'manual_required' ? 'manual_required' : 'passive' };
+    if (browserStage === 'poster_wait') stage('scan_complete');
+    return { ok: true, html, consentHandling: action === 'manual_required' ? 'manual_required' : 'passive', stage: browserStage };
   } finally {
     if (targetId) await cdp.send('Target.closeTarget', { targetId }, null, 1500).catch(() => {});
     cdp.close();
@@ -111,4 +122,4 @@ async function collect() {
 }
 
 try { process.stdout.write(JSON.stringify(await collect())); }
-catch (error) { process.stdout.write(JSON.stringify({ ok: false, error: error?.message || 'headless_dom_failed' })); }
+catch (error) { process.stdout.write(JSON.stringify({ ok: false, error: error?.message || 'headless_dom_failed', stage: browserStage })); }

@@ -1548,7 +1548,8 @@ async function renderMetadataWithEdge(targetUrl) {
               diagnostic: parsed.diagnostic || Buffer.concat(stderr).toString("utf8").slice(0, 1000),
               challenge: Boolean(parsed.challenge),
               challengeTitle: parsed.challengeTitle || null,
-              challengeProvider: parsed.challengeProvider || null
+              challengeProvider: parsed.challengeProvider || null,
+              stage: parsed.stage || null
             });
             return;
           }
@@ -1577,6 +1578,7 @@ async function renderMetadataWithEdge(targetUrl) {
       metadata,
       mediaSignals: extractMediaDiscoverySignals(html, targetUrl),
       bytes: Buffer.byteLength(html),
+      stage: helperResult.stage || null,
       diagnostic: helperResult.diagnostic || null
     };
   } finally {
@@ -1728,6 +1730,7 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
   let browserDiagnostic = null;
   let browserExtractorStats = null;
   let browserChallenge = false;
+  let browserStage = null;
 
   const restrictedStatus = [401, 403, 405, 406, 418].includes(htmlResult.status);
   const authorizedProfile = authorizationProfileFor(targetUrl);
@@ -1746,6 +1749,7 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
   if (shouldTryBrowser) {
     browserFallbackAttempted = true;
     const browser = await renderMetadataWithEdge(targetUrl);
+    browserStage = browser.stage || null;
     if (browser.ok) {
       usedBrowserFallback = true;
       browserExtractorStats = browser.metadata?.extractorStats || null;
@@ -1807,6 +1811,7 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
     authorizedBrowserSession: Boolean(authorizedLiveSession),
     browserFallback: usedBrowserFallback,
     browserFallbackAttempted,
+    browserFallbackStage: browserStage,
     browserFallbackError: browserError,
     browserFallbackDiagnostic: browserDiagnostic,
     challengeDetected: Boolean((httpChallenge && !usedBrowserFallback) || browserChallenge),
@@ -3397,7 +3402,7 @@ app.get("/api/network-status", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
-    version: "2.8.4",
+    version: "2.8.5",
     limits: {
       globalNetwork: GLOBAL_NETWORK_LIMIT,
       perHostNetwork: PER_HOST_NETWORK_LIMIT,
@@ -3607,7 +3612,7 @@ app.get("/api/preview", previewHandler);
 app.post("/api/preview", previewHandler);
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Video preview engine v2.8.4 listening on http://127.0.0.1:${PORT}`);
+  console.log(`Video preview engine v2.8.5 listening on http://127.0.0.1:${PORT}`);
   console.log(`Network limits: ${GLOBAL_NETWORK_LIMIT} global / ${PER_HOST_NETWORK_LIMIT} per host.`);
   console.log(`DNS governor: ${DNS_BASE_RATE_PER_SECOND}/s base, ${DNS_MAX_RATE_PER_SECOND}/s max, burst ${DNS_BURST}, ${DNS_CACHE_TTL_MS / 1000}s validated cache.`);
   console.log(`Edge fallback: ${BROWSER_FALLBACK_LIMIT} isolated helper worker; helper proxy limit ${BROWSER_PROXY_NETWORK_LIMIT}.`);

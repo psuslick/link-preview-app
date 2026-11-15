@@ -1,4 +1,4 @@
-# Link Preview App — complete v2.8.4 source tree
+# Link Preview App — complete v2.8.5 source tree
 
 This is the **complete application source tree**, assembled from the supplied
 `link-preview-app.zip` and the v2.7.6 source, followed by the v2.7.7, v2.7.8 and v2.7.9 preview improvements, v2.8.0 workspace recovery, and v2.8.1 full same-site recovery. The Git history (`.git/`) and
@@ -237,3 +237,14 @@ images working correctly without issuing new requests just to evaluate a filter.
   Manual site verification and access controls remain the website's normal flow.
 - No host-mapped writes, persistent diagnostic logging, extra dependency,
   bootstrap, or launcher changes are required.
+
+
+## v2.8.5 — fixed-category browser-stage diagnostics
+
+The Copy preview diagnostic report now distinguishes the last reached local Edge
+inspection stage when a preview fallback succeeds or fails. These stages contain
+no site details, page text, hostnames, links, titles, identifiers, or raw errors.
+
+This release does not expand browser concurrency, increase network bandwidth,
+automate access-control declarations, or upload diagnostic data. The hard timeout
+and per-host safety limits remain in place until the evidence isolates a fix.
