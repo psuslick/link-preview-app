@@ -37,6 +37,8 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
   const methods = Object.fromEntries(METHODS.map((name) => [name, 0]));
   const failures = Object.fromEntries(FALLBACK_CATEGORIES.map((name) => [`fallbackFailure_${name}`, 0]));
   const stages = Object.fromEntries([...BROWSER_STAGES, 'unreported'].map((name) => [`fallbackStage_${name}`, 0]));
+  const preflightFailures = Object.fromEntries(FALLBACK_CATEGORIES.map((name) => [`fallbackPreflightFailure_${name}`, 0]));
+  const preflightStages = Object.fromEntries([...BROWSER_STAGES, 'unreported'].map((name) => [`fallbackPreflightStage_${name}`, 0]));
   const statuses = Object.fromEntries(["http200", "http401_403", "http404_410", "http429_503", "httpOther", "httpUnknown"].map((name) => [`missing_${name}`, 0]));
   const counts = { total: previews.length, thumb: 0, withoutThumb: 0, queued: 0, loading: 0, ready: 0, failed: 0,
     fallbackQueued: 0, fallbackAttempted: 0, fallbackUsed: 0, fallbackAttemptedWithoutImage: 0,
@@ -56,6 +58,10 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
       if (!hasImage) counts.fallbackAttemptedWithoutImage++;
       failures[`fallbackFailure_${classifySafeBrowserFailure(item.browserFallbackError)}`]++;
       stages[`fallbackStage_${safeBrowserStage(item.browserFallbackStage)}`]++;
+      if (item.browserFallbackPreflightError) {
+        preflightFailures[`fallbackPreflightFailure_${classifySafeBrowserFailure(item.browserFallbackPreflightError)}`]++;
+        preflightStages[`fallbackPreflightStage_${safeBrowserStage(item.browserFallbackPreflightStage)}`]++;
+      }
     } else if (!hasImage) counts.fallbackNotAttemptedWithoutImage++;
     if (item.browserFallback) counts.fallbackUsed++;
     if (item.browserFallbackSkippedReason === "same_host_public_probe_unresolved") counts.skippedByHostPolicy++;
@@ -70,7 +76,7 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
   }
   const dns = networkState?.dns || {}, http = networkState?.http || {}, traffic = networkState?.traffic || {};
   return [
-    "Link Preview App v2.8.5 — privacy-safe diagnostic summary",
+    "Link Preview App v2.8.6 — privacy-safe diagnostic summary",
     `Capture time: ${capturedAt.toISOString()}`,
     `Workspace: ${workspaceLoaded ? "ready" : "restoring"}`,
     `Processing: ${processing ? "active" : "idle"}`,
@@ -78,6 +84,8 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     ...Object.entries(statuses).map(([name, value]) => `${name}: ${value}`),
     ...Object.entries(failures).map(([name, value]) => `${name}: ${value}`),
     ...Object.entries(stages).map(([name, value]) => `${name}: ${value}`),
+    ...Object.entries(preflightFailures).map(([name, value]) => `${name}: ${value}`),
+    ...Object.entries(preflightStages).map(([name, value]) => `${name}: ${value}`),
     ...Object.entries(methods).map(([name, value]) => `method_${name}: ${value}`),
     `Mean preview response: ${timed ? Math.round(totalClientMs / timed) : 0} ms`,
     `DNS queued: ${Number(dns.queued) || 0}`,

@@ -336,11 +336,14 @@ function App() {
       if (result?.ok) workspaceRevisionRef.current = result.revision || 0;
       const state = result?.state;
       if (state?.schema === 1) {
-        const restored = (state.previews || []).map((item) =>
-          item.state === "loading" || item.state === "queued"
-            ? { ...item, state: "failed", browserFallbackQueued: false, error: "Interrupted by app-tab reload; use Retry failed to resume." }
-            : item
-        );
+        const restored = (state.previews || []).map((item) => {
+          const interrupted = item.state === "loading" || item.state === "queued";
+          return {
+            ...item,
+            browserFallbackQueued: false,
+            ...(interrupted ? { state: "failed", error: "Interrupted by app-tab reload; use Retry failed to resume." } : {})
+          };
+        });
         setPreviews(restored);
         setFinderJobs((state.finderJobs || []).map((job) =>
           job.state === "queued" || job.state === "running"
@@ -775,6 +778,11 @@ function App() {
       }
     } finally {
       setProcessing(false);
+      // The automated browser pass is over; never leave stale queued indicators
+      // on cards that could not be processed. The link remains retryable.
+      setPreviews((current) => current.map((item) => item.browserFallbackQueued
+        ? { ...item, browserFallbackQueued: false }
+        : item));
       for (const item of siteSessionItems) {
         patchPreview(item.id, {
           siteSessionRecommended: true,

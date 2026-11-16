@@ -1471,6 +1471,7 @@ async function renderMetadataWithEdge(targetUrl) {
       const child = spawn(
         process.execPath,
         [
+          "--experimental-websocket",
           EDGE_HELPER_PATH,
           targetUrl,
           String(BROWSER_FALLBACK_TIMEOUT_MS),
@@ -1731,6 +1732,8 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
   let browserExtractorStats = null;
   let browserChallenge = false;
   let browserStage = null;
+  let browserPreflightError = null;
+  let browserPreflightStage = null;
 
   const restrictedStatus = [401, 403, 405, 406, 418].includes(htmlResult.status);
   const authorizedProfile = authorizationProfileFor(targetUrl);
@@ -1750,6 +1753,8 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
     browserFallbackAttempted = true;
     const browser = await renderMetadataWithEdge(targetUrl);
     browserStage = browser.stage || null;
+    browserPreflightError = browser.preflightError || null;
+    browserPreflightStage = browser.preflightStage || null;
     if (browser.ok) {
       usedBrowserFallback = true;
       browserExtractorStats = browser.metadata?.extractorStats || null;
@@ -1812,6 +1817,8 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
     browserFallback: usedBrowserFallback,
     browserFallbackAttempted,
     browserFallbackStage: browserStage,
+    browserFallbackPreflightError: browserPreflightError,
+    browserFallbackPreflightStage: browserPreflightStage,
     browserFallbackError: browserError,
     browserFallbackDiagnostic: browserDiagnostic,
     challengeDetected: Boolean((httpChallenge && !usedBrowserFallback) || browserChallenge),
@@ -2349,7 +2356,7 @@ async function renderRawHtmlFromAuthorizedSession(targetUrl, debugPort) {
 
 async function renderRawHtmlWithAuthorizedProfile(targetUrl, profileDir) {
   return await new Promise((resolve) => {
-    const child = spawn(process.execPath, [EDGE_HELPER_PATH, targetUrl, "9000", String(BROWSER_PROXY_NETWORK_LIMIT), String(PER_HOST_NETWORK_LIMIT), String(BROWSER_DOM_LIMIT_BYTES), profileDir], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, ["--experimental-websocket", EDGE_HELPER_PATH, targetUrl, "9000", String(BROWSER_PROXY_NETWORK_LIMIT), String(PER_HOST_NETWORK_LIMIT), String(BROWSER_DOM_LIMIT_BYTES), profileDir], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const chunks = [];
     let bytes = 0;
     let settled = false;
@@ -3402,7 +3409,7 @@ app.get("/api/network-status", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
-    version: "2.8.5",
+    version: "2.8.6",
     limits: {
       globalNetwork: GLOBAL_NETWORK_LIMIT,
       perHostNetwork: PER_HOST_NETWORK_LIMIT,
@@ -3612,7 +3619,7 @@ app.get("/api/preview", previewHandler);
 app.post("/api/preview", previewHandler);
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Video preview engine v2.8.5 listening on http://127.0.0.1:${PORT}`);
+  console.log(`Video preview engine v2.8.6 listening on http://127.0.0.1:${PORT}`);
   console.log(`Network limits: ${GLOBAL_NETWORK_LIMIT} global / ${PER_HOST_NETWORK_LIMIT} per host.`);
   console.log(`DNS governor: ${DNS_BASE_RATE_PER_SECOND}/s base, ${DNS_MAX_RATE_PER_SECOND}/s max, burst ${DNS_BURST}, ${DNS_CACHE_TTL_MS / 1000}s validated cache.`);
   console.log(`Edge fallback: ${BROWSER_FALLBACK_LIMIT} isolated helper worker; helper proxy limit ${BROWSER_PROXY_NETWORK_LIMIT}.`);

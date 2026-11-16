@@ -1,4 +1,4 @@
-# Link Preview App — complete v2.8.5 source tree
+# Link Preview App — complete v2.8.6 source tree
 
 This is the **complete application source tree**, assembled from the supplied
 `link-preview-app.zip` and the v2.7.6 source, followed by the v2.7.7, v2.7.8 and v2.7.9 preview improvements, v2.8.0 workspace recovery, and v2.8.1 full same-site recovery. The Git history (`.git/`) and
@@ -56,6 +56,25 @@ link lists in this repository or in the host-mapped payload. The app does not
 integrate with HA/Kuma. The launcher allows clipboard redirection because the
 user's workflow involves copying links; it is an intentional host/Sandbox
 interaction.
+
+## v2.8.6 — browser inspector compatibility and clearer diagnostics
+
+The unattended Edge inspection helpers now explicitly enable the runtime's
+WebSocket implementation, matching the already-working option used by the
+visible-session helper. On portable Node runtimes that do not expose WebSocket
+by default, the previous code skipped the staged inspector and could time out
+using the older DOM-dump fallback.
+
+If a staged inspection still fails and the older fallback is attempted, the
+aggregate diagnostic report retains **fixed-category** first-attempt failure
+information (`fallbackPreflightFailure_*` and `fallbackPreflightStage_*`) rather
+than showing only `legacy_dump`. These counters contain no target addresses,
+page text, titles, site IDs, or raw errors. Browser queue flags are cleared
+when processing completes or a saved workspace is reloaded.
+
+No new remote service, media download, network worker, persistent log, or
+cross-application integration is introduced. Live Windows Sandbox/Edge
+verification is still required.
 
 ## v2.7.9 — improved batch preview recovery
 

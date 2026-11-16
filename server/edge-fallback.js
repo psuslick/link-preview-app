@@ -295,7 +295,7 @@ async function killTree(child) {
 // ordinary cookie/privacy dialogs and suppress large media payload requests.
 // A missing DevTools interface falls back to the old DOM-dump method.
 async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
-  if (typeof WebSocket !== "function") return null;
+  if (typeof WebSocket !== "function") return { ok: false, error: "websocket_api_unavailable", stage: "worker_start" };
   const portFile = path.join(profileDir, "DevToolsActivePort");
   await fs.rm(portFile, { force: true }).catch(() => {});
   const browser = spawn(edgePath, [
@@ -321,6 +321,7 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
     const result = await new Promise((resolve) => {
       let lastStage = 'worker_start';
       worker = spawn(process.execPath, [
+        "--experimental-websocket",
         path.join(path.dirname(fileURLToPath(import.meta.url)), "edge-headless-cdp.js"),
         targetUrl, String(port), String(DOM_LIMIT_BYTES)
       ], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -381,6 +382,23 @@ async function run() {
     // retain the older DOM-dump path without silently disabling previews.
     const assisted = await tryPassiveConsentBrowser(edgePath, profileDir, proxy.port);
     if (!shouldTryLegacyDomDump(assisted)) return { ...assisted, networkBytes: proxy.traffic.downloadedBytes };
+    // The legacy dump is a secondary recovery attempt. Do not lose the
+    // primary inspector's failure stage if that recovery also fails.
+    // Only carry stable internal reason identifiers into workspace diagnostics.
+    // Do not retain an unexpected error message that could contain page data.
+    const safePreflightErrors = new Set([
+      "websocket_api_unavailable", "debugger_not_ready", "debugger_socket_missing",
+      "debugger_connection_failed", "debugger_closed", "debugger_command_timeout",
+      "debugger_command_failed", "target_attach_failed", "empty_browser_dom",
+      "passive_browser_worker_error", "passive_browser_bad_output"
+    ]);
+    const preflightError = safePreflightErrors.has(assisted?.error)
+      ? assisted.error : "passive_browser_failed";
+    const preflightStage = new Set([
+      "browser_launch", "worker_start", "debugger_connect", "target_attach",
+      "navigation", "poster_wait", "consent_interaction", "manual_required",
+      "poster_detected", "scan_complete"
+    ]).has(assisted?.stage) ? assisted.stage : "worker_start";
     const args = [
       "--headless=new",
       "--disable-gpu",
@@ -464,7 +482,7 @@ async function run() {
         }
       });
     });
-    return { ...result, networkBytes: proxy.traffic.downloadedBytes };
+    return { ...result, preflightError, preflightStage, networkBytes: proxy.traffic.downloadedBytes };
   } finally {
     await killTree(edge).catch(() => {});
     await proxy.close().catch(() => {});
