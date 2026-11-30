@@ -31,8 +31,8 @@ test("legacy DOM dump is attempted only on local DevTools setup failures", () =>
 });
 test("bulk importer probes multiple independent URLs per site before pausing fallback", () => {
   assert.match(ui, /HOST_FALLBACK_SAMPLE_LIMIT = 3/);
-  assert.match(ui, /hostItems\.slice\(0, HOST_FALLBACK_SAMPLE_LIMIT\)/);
-  assert.match(ui, /foundWorkingPublicPreview/);
+  assert.match(ui, /new IncrementalPreviewRecovery\(/);
+  assert.match(ui, /maxProbes: HOST_FALLBACK_SAMPLE_LIMIT/);
   assert.match(ui, /same_host_public_probe_unresolved/);
 });
 

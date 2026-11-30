@@ -76,7 +76,7 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
   }
   const dns = networkState?.dns || {}, http = networkState?.http || {}, traffic = networkState?.traffic || {};
   return [
-    "Link Preview App v2.8.6 — privacy-safe diagnostic summary",
+    "Link Preview App v2.8.7 — privacy-safe diagnostic summary",
     `Capture time: ${capturedAt.toISOString()}`,
     `Workspace: ${workspaceLoaded ? "ready" : "restoring"}`,
     `Processing: ${processing ? "active" : "idle"}`,
@@ -93,6 +93,9 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     `DNS errors: ${Number(dns.errors) || 0}`,
     `HTTP active: ${Number(http.active) || 0}`,
     `HTTP queued: ${Number(http.queued) || 0}`,
+    `Backend transfer cap KiB/s: ${Math.round((Number(traffic.byteBudget?.bytesPerSecond) || 0) / 1024)}`,
+    `Outbound start gap ms: ${Number(traffic.outboundStartGapMs) || 0}`,
+    `Per-host start gap ms: ${Number(traffic.perHostStartGapMs) || 0}`,
     `Backend bytes: ${Number(traffic.backendResponseBytesTotal) || 0}`,
     `Browser proxy bytes: ${Number(traffic.browserProxyBytesTotal) || 0}`,
     "Contains fixed categories, aggregate counts and timestamps only.",

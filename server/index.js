@@ -20,22 +20,25 @@ import { imageRefererStrategies } from "./image-referer-policy.js";
 import { evaluateCandidateEvidence, isDistinctMediaIdentity, distinctiveTitleTokens } from "./finder-relevance.js";
 import { headHasThumbnailMetadata, isGenericGateTitle, isManualVerificationPage, shouldFetchFullHtml } from "./preview-pass-policy.js";
 import { inlinePosterUrls } from "./script-poster-policy.js";
-import { passiveBrowserNeeded, outboundRequestSpacingMs } from "./preview-runtime-policy.js";
+import { passiveBrowserNeeded, outboundRequestSpacingMs, perHostRequestSpacingMs } from "./preview-runtime-policy.js";
+import { ByteRateBudget } from "./traffic-budget.js";
 
 const PORT = 3000;
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0";
 
-// High-throughput but bounded defaults for hundreds of video links.
-const GLOBAL_NETWORK_LIMIT = 7;
-const PER_HOST_NETWORK_LIMIT = 2;
+// Conservative defaults for large imports. Two frontend workers and one isolated
+// browser worker remain separately rate-limited; browser transfer limits are
+// enforced in the helper proxy, not by this ordinary-backend byte budget.
+const GLOBAL_NETWORK_LIMIT = 4;
+const PER_HOST_NETWORK_LIMIT = 1;
 const REQUEST_TIMEOUT_MS = 9000;
 const HTML_LIMIT_BYTES = 512 * 1024;
 const MEDIA_DISCOVERY_HTML_LIMIT_BYTES = 1024 * 1024;
 const JSON_LIMIT_BYTES = 256 * 1024;
 const IMAGE_LIMIT_BYTES = 4 * 1024 * 1024;
-const IMAGE_NETWORK_LIMIT = 2;
+const IMAGE_NETWORK_LIMIT = 1;
 const MAX_REDIRECTS = 5;
 const MAX_RETRIES = 1;
 const CACHE_TTL_MS = 30 * 60 * 1000;
@@ -45,10 +48,10 @@ const CACHE_MAX_ENTRIES = 1500;
 // otherwise create a benchmark-like burst of new host resolutions even while
 // socket concurrency remains bounded. Successful public resolutions are cached
 // briefly and concurrent requests for the same hostname share one lookup.
-const DNS_BASE_RATE_PER_SECOND = 4;
-const DNS_MAX_RATE_PER_SECOND = 6;
-const DNS_MIN_RATE_PER_SECOND = 2;
-const DNS_BURST = 6;
+const DNS_BASE_RATE_PER_SECOND = 3;
+const DNS_MAX_RATE_PER_SECOND = 4;
+const DNS_MIN_RATE_PER_SECOND = 1;
+const DNS_BURST = 4;
 const DNS_CACHE_TTL_MS = 30_000;
 const DNS_PRESSURE_COOLDOWN_MS = 30_000;
 const DNS_GOVERNOR_TOKEN = crypto.randomBytes(24).toString("hex");
@@ -76,7 +79,8 @@ const HOST_REACHABILITY_TIMEOUT_MS = 6000;
 
 // Browser fallback is deliberately much narrower than metadata fetching.
 const BROWSER_FALLBACK_LIMIT = 1;
-const BROWSER_PROXY_NETWORK_LIMIT = 3;
+const BROWSER_PROXY_NETWORK_LIMIT = 2;
+const BROWSER_PROXY_PER_HOST_LIMIT = 2; // A page may need HTML and a poster concurrently.
 const BROWSER_FALLBACK_TIMEOUT_MS = 15_000;
 const BROWSER_CHALLENGE_COOLDOWN_MS = 10 * 60 * 1000;
 const BROWSER_DOM_LIMIT_BYTES = 2 * 1024 * 1024;
@@ -117,6 +121,8 @@ const bingSearchGate = new Semaphore(1);
 // In-memory traffic counters and a global connection-start pacer. Neither
 // writes to disk nor records hostnames or link content.
 let nextOutboundStartAt = 0;
+const nextHostStartAt = new Map();
+const responseByteBudget = new ByteRateBudget({ bytesPerSecond: 512 * 1024, burstBytes: 1024 * 1024 });
 
 const aggregateTraffic = { totalBytes: 0, imageBytes: 0, browserBytes: 0, recent: [] };
 function trackResponseTraffic(byteCount, kind) {
@@ -139,14 +145,26 @@ function trafficSnapshot() {
     backendImageBytesTotal: aggregateTraffic.imageBytes,
     browserProxyBytesTotal: aggregateTraffic.browserBytes,
     outboundStartGapMs: outboundRequestSpacingMs(dnsGovernor.pressureState()),
+    perHostStartGapMs: perHostRequestSpacingMs(dnsGovernor.pressureState()),
+    byteBudget: responseByteBudget.status(),
     observedBytesLastMinute: aggregateTraffic.recent.reduce((sum, entry) => sum + entry[1], 0),
     note: "Aggregate backend HTTP and isolated headless-browser proxy bytes only; separate live Edge and local search traffic excluded. Memory-only."
   };
 }
-async function paceOutboundStart() {
+async function paceOutboundStart(hostname = '') {
   const now = Date.now();
-  const startAt = Math.max(now, nextOutboundStartAt);
-  nextOutboundStartAt = startAt + outboundRequestSpacingMs(dnsGovernor.pressureState());
+  const pressure = dnsGovernor.pressureState();
+  const host = String(hostname).toLowerCase();
+  const hostStartAt = host ? (nextHostStartAt.get(host) || 0) : 0;
+  const startAt = Math.max(now, nextOutboundStartAt, hostStartAt);
+  nextOutboundStartAt = startAt + outboundRequestSpacingMs(pressure);
+  if (host) nextHostStartAt.set(host, startAt + perHostRequestSpacingMs(pressure));
+  // Keep only recent process-local host reservations in long-running sessions.
+  if (nextHostStartAt.size > 2048) {
+    for (const [key, timestamp] of nextHostStartAt) {
+      if (timestamp < now - 60_000) nextHostStartAt.delete(key);
+    }
+  }
   if (startAt > now) await new Promise((resolve) => setTimeout(resolve, startAt - now));
 }
 const hostSemaphores = new Map();
@@ -632,6 +650,9 @@ async function readLimitedBody(body, maxBytes, stopAtHeadEnd = false) {
       break;
     }
     const used = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+    // Deliberately backpressure body reads instead of merely counting bytes
+    // afterward; all ordinary backend response kinds share this RAM-only cap.
+    await responseByteBudget.take(used.length);
     chunks.push(used);
     bytes += used.length;
 
@@ -700,14 +721,18 @@ async function fetchBounded(
 
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       await waitForHostCooldown(hostname);
-      await paceOutboundStart();
       const releaseImage = kind === "image" ? await imageNetwork.acquire() : null;
       const releaseGlobal = await globalNetwork.acquire();
       const releaseHost = await getHostSemaphore(hostname).acquire();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let timer;
 
       try {
+        // Reserve a start time only after obtaining a bounded network slot.
+        // Otherwise hundreds of image requests could reserve minutes of future
+        // start times even if the browser tab is then closed or processing stops.
+        await paceOutboundStart(hostname);
+        timer = setTimeout(() => controller.abort(), timeoutMs);
         const response = await fetch(currentUrl, {
           method: "GET",
           redirect: "manual",
@@ -1476,7 +1501,7 @@ async function renderMetadataWithEdge(targetUrl) {
           targetUrl,
           String(BROWSER_FALLBACK_TIMEOUT_MS),
           String(BROWSER_PROXY_NETWORK_LIMIT),
-          String(PER_HOST_NETWORK_LIMIT),
+          String(BROWSER_PROXY_PER_HOST_LIMIT),
           String(BROWSER_DOM_LIMIT_BYTES),
           activeProfile || ""
         ],
@@ -2356,7 +2381,7 @@ async function renderRawHtmlFromAuthorizedSession(targetUrl, debugPort) {
 
 async function renderRawHtmlWithAuthorizedProfile(targetUrl, profileDir) {
   return await new Promise((resolve) => {
-    const child = spawn(process.execPath, ["--experimental-websocket", EDGE_HELPER_PATH, targetUrl, "9000", String(BROWSER_PROXY_NETWORK_LIMIT), String(PER_HOST_NETWORK_LIMIT), String(BROWSER_DOM_LIMIT_BYTES), profileDir], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, ["--experimental-websocket", EDGE_HELPER_PATH, targetUrl, "9000", String(BROWSER_PROXY_NETWORK_LIMIT), String(BROWSER_PROXY_PER_HOST_LIMIT), String(BROWSER_DOM_LIMIT_BYTES), profileDir], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const chunks = [];
     let bytes = 0;
     let settled = false;
@@ -3409,13 +3434,14 @@ app.get("/api/network-status", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
-    version: "2.8.6",
+    version: "2.8.7",
     limits: {
       globalNetwork: GLOBAL_NETWORK_LIMIT,
       perHostNetwork: PER_HOST_NETWORK_LIMIT,
       imageNetwork: IMAGE_NETWORK_LIMIT,
       browserFallback: BROWSER_FALLBACK_LIMIT,
       browserProxyNetwork: BROWSER_PROXY_NETWORK_LIMIT,
+      browserProxyPerHostNetwork: BROWSER_PROXY_PER_HOST_LIMIT,
       htmlBytes: HTML_LIMIT_BYTES,
       imageBytes: IMAGE_LIMIT_BYTES,
       timeoutMs: REQUEST_TIMEOUT_MS,
@@ -3424,7 +3450,11 @@ app.get("/api/status", (_req, res) => {
       dnsMaxRatePerSecond: DNS_MAX_RATE_PER_SECOND,
       dnsMinRatePerSecond: DNS_MIN_RATE_PER_SECOND,
       dnsBurst: DNS_BURST,
-      dnsCacheTtlMs: DNS_CACHE_TTL_MS
+      dnsCacheTtlMs: DNS_CACHE_TTL_MS,
+      backendBytesPerSecond: responseByteBudget.bytesPerSecond,
+      backendBurstBytes: responseByteBudget.burstBytes,
+      outboundStartGapMs: outboundRequestSpacingMs(),
+      perHostStartGapMs: perHostRequestSpacingMs()
     },
     dns: dnsGovernor.status(),
     activeNetwork: globalNetwork.active,
@@ -3619,7 +3649,7 @@ app.get("/api/preview", previewHandler);
 app.post("/api/preview", previewHandler);
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Video preview engine v2.8.6 listening on http://127.0.0.1:${PORT}`);
+  console.log(`Video preview engine v2.8.7 listening on http://127.0.0.1:${PORT}`);
   console.log(`Network limits: ${GLOBAL_NETWORK_LIMIT} global / ${PER_HOST_NETWORK_LIMIT} per host.`);
   console.log(`DNS governor: ${DNS_BASE_RATE_PER_SECOND}/s base, ${DNS_MAX_RATE_PER_SECOND}/s max, burst ${DNS_BURST}, ${DNS_CACHE_TTL_MS / 1000}s validated cache.`);
   console.log(`Edge fallback: ${BROWSER_FALLBACK_LIMIT} isolated helper worker; helper proxy limit ${BROWSER_PROXY_NETWORK_LIMIT}.`);

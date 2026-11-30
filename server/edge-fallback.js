@@ -1,5 +1,7 @@
 import http from "node:http";
 import net from "node:net";
+import { Transform } from "node:stream";
+import { ByteRateBudget } from "./traffic-budget.js";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +17,15 @@ const GLOBAL_LIMIT = Math.max(1, Number(process.argv[4]) || 8);
 const PER_HOST_LIMIT = Math.max(1, Number(process.argv[5]) || 4);
 const DOM_LIMIT_BYTES = Math.max(256 * 1024, Number(process.argv[6]) || 2 * 1024 * 1024);
 const HTTP_RESOURCE_LIMIT_BYTES = 4 * 1024 * 1024;
+// An isolated helper handles just one page. Bound cumulative encrypted and
+// unencrypted downstream bytes as well as sustained bandwidth, without reading
+// or recording page/URL content for diagnostic purposes.
+const MAX_BROWSER_ATTEMPT_BYTES = 8 * 1024 * 1024;
+const BROWSER_BYTES_PER_SECOND = 256 * 1024;
+const BROWSER_BURST_BYTES = 512 * 1024;
+const MAX_BROWSER_UPLOAD_BYTES = 1024 * 1024;
+const BROWSER_UPLOAD_BYTES_PER_SECOND = 128 * 1024;
+const MAX_LOCAL_PROXY_SOCKETS = 16;
 const AUTH_PROFILE_DIR = process.argv[7] || null;
 
 class Semaphore {
@@ -135,6 +146,44 @@ async function findEdgeExecutable() {
 async function startSafetyProxy() {
   const sockets = new Set();
   const traffic = { downloadedBytes: 0 };
+  const byteBudget = new ByteRateBudget({ bytesPerSecond: BROWSER_BYTES_PER_SECOND, burstBytes: BROWSER_BURST_BYTES });
+  const uploadBudget = new ByteRateBudget({ bytesPerSecond: BROWSER_UPLOAD_BYTES_PER_SECOND, burstBytes: 256 * 1024 });
+  let nextStartAt = 0;
+  const nextHostAt = new Map();
+  async function paceBrowserConnection(host) {
+    const now = Date.now();
+    const start = Math.max(now, nextStartAt, nextHostAt.get(host) || 0);
+    nextStartAt = start + 750;
+    nextHostAt.set(host, start + 1500);
+    if (start > now) await new Promise((resolve) => setTimeout(resolve, start - now));
+  }
+  function meteredStream(maxResourceBytes = Infinity) {
+    let resourceBytes = 0;
+    return new Transform({
+      transform(chunk, _encoding, callback) {
+        resourceBytes += chunk.length;
+        if (resourceBytes > maxResourceBytes || traffic.downloadedBytes + chunk.length > MAX_BROWSER_ATTEMPT_BYTES) {
+          callback(new Error("browser_proxy_transfer_budget_exceeded"));
+          return;
+        }
+        traffic.downloadedBytes += chunk.length;
+        byteBudget.take(chunk.length).then(() => callback(null, chunk), callback);
+      }
+    });
+  }
+  function meteredUpload() {
+    let uploadedBytes = 0;
+    return new Transform({
+      transform(chunk, _encoding, callback) {
+        uploadedBytes += chunk.length;
+        if (uploadedBytes > MAX_BROWSER_UPLOAD_BYTES) {
+          callback(new Error("browser_proxy_upload_budget_exceeded"));
+          return;
+        }
+        uploadBudget.take(chunk.length).then(() => callback(null, chunk), callback);
+      }
+    });
+  }
   const proxy = http.createServer(async (req, res) => {
     let url;
     try {
@@ -151,6 +200,7 @@ async function startSafetyProxy() {
     }
 
     const hostname = url.hostname.toLowerCase();
+    await paceBrowserConnection(hostname);
     const releaseGlobal = await globalGate.acquire();
     const releaseHost = await hostGate(hostname).acquire();
     let finalized = false;
@@ -186,19 +236,12 @@ async function startSafetyProxy() {
           return;
         }
         res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
-        let bytes = 0;
-        upstreamRes.on("data", (chunk) => {
-          bytes += chunk.length;
-          traffic.downloadedBytes += chunk.length;
-          if (bytes > HTTP_RESOURCE_LIMIT_BYTES) {
-            upstreamRes.destroy();
-            res.end();
-          } else if (!res.destroyed) {
-            res.write(chunk);
-          }
-        });
-        upstreamRes.once("end", () => { if (!res.destroyed) res.end(); finalize(); });
-        upstreamRes.once("error", () => { if (!res.destroyed) res.destroy(); finalize(); });
+        const limiter = meteredStream(HTTP_RESOURCE_LIMIT_BYTES);
+        limiter.once("error", () => { upstreamRes.destroy(); res.destroy(); finalize(); });
+        upstreamRes.pipe(limiter).pipe(res);
+        upstreamRes.once("end", finalize);
+        upstreamRes.once("error", () => { res.destroy(); finalize(); });
+        res.once("close", () => { upstreamRes.destroy(); finalize(); });
       });
       upstream.setTimeout(8000, () => upstream.destroy(new Error("proxy_timeout")));
       upstream.once("error", () => {
@@ -215,6 +258,7 @@ async function startSafetyProxy() {
   });
 
   proxy.on("connection", (socket) => {
+    if (sockets.size >= MAX_LOCAL_PROXY_SOCKETS) { socket.destroy(); return; }
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
     socket.on("error", () => {});
@@ -230,6 +274,7 @@ async function startSafetyProxy() {
         const port = Number(authority.port || 443);
         if (port !== 443) throw new Error("connect_port_blocked");
 
+        await paceBrowserConnection(hostname);
         const resolved = await resolvePublicAddress(hostname);
         const releaseGlobal = await globalGate.acquire();
         const releaseHost = await hostGate(hostname).acquire();
@@ -242,7 +287,10 @@ async function startSafetyProxy() {
         };
 
         const upstream = net.connect({ host: resolved.address, port, family: resolved.family });
-        upstream.on("data", (chunk) => { traffic.downloadedBytes += chunk.length; });
+        const uploadLimiter = meteredUpload();
+        uploadLimiter.once("error", () => { upstream.destroy(); clientSocket.destroy(); });
+        const limiter = meteredStream();
+        limiter.once("error", () => { upstream.destroy(); clientSocket.destroy(); });
         upstream.on("error", () => clientSocket.destroy());
         upstream.setTimeout(EDGE_TIMEOUT_MS + 4000, () => upstream.destroy());
         clientSocket.setTimeout(EDGE_TIMEOUT_MS + 4000, () => clientSocket.destroy());
@@ -251,8 +299,8 @@ async function startSafetyProxy() {
           if (clientSocket.destroyed) { upstream.destroy(); finalize(); return; }
           clientSocket.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: LinkPreviewSafeProxy\r\n\r\n");
           if (head?.length) upstream.write(head);
-          clientSocket.pipe(upstream);
-          upstream.pipe(clientSocket);
+          clientSocket.pipe(uploadLimiter).pipe(upstream);
+          upstream.pipe(limiter).pipe(clientSocket);
         });
         upstream.once("close", finalize);
         clientSocket.once("close", () => { upstream.destroy(); finalize(); });

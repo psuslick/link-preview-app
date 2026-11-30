@@ -1,4 +1,4 @@
-# Link Preview App — complete v2.8.6 source tree
+# Link Preview App — complete v2.8.7 source tree
 
 This is the **complete application source tree**, assembled from the supplied
 `link-preview-app.zip` and the v2.7.6 source, followed by the v2.7.7, v2.7.8 and v2.7.9 preview improvements, v2.8.0 workspace recovery, and v2.8.1 full same-site recovery. The Git history (`.git/`) and
@@ -56,6 +56,37 @@ link lists in this repository or in the host-mapped payload. The app does not
 integrate with HA/Kuma. The launcher allows clipboard redirection because the
 user's workflow involves copying links; it is an intentional host/Sandbox
 interaction.
+
+## v2.8.7 — progressive recovery with conservative network protections
+
+**This release prioritizes network responsiveness over batch throughput.**
+Browser recovery starts during a large import instead of waiting for every
+ordinary preview to finish. Two ordinary preview workers and **one sequential
+browser-recovery worker** share the overall workload. Unsuccessful same-site
+browser attempts remain capped at three; a proven working source may be
+processed sequentially without an arbitrary count limit.
+
+The ordinary backend uses a maximum of 4 concurrent HTTP operations, 1 per
+source, 1 image transfer, a minimum 500 ms gap between request starts and
+1,750 ms between starts to the same source. Under DNS pressure, those intervals
+increase. DNS has a 3/s normal base, 4/s ceiling, and 1/s stressed minimum.
+Ordinary downloaded response bodies share a 512 KiB/s sustained rate limit
+with a 1 MiB burst allowance. The unattended browser helper separately limits
+itself to 2 proxy connections, 256 KiB/s sustained inbound transfer with an
+8 MiB per-attempt ceiling, and bounded upload traffic. No source-specific
+address, URL, metadata, or raw error is recorded by these RAM-only controls.
+
+**Stop after current requests** is available during an import. It stops
+scheduling new requests, allowing already-running requests to finish. Any
+never-started preview links remain in the workspace for **Resume unstarted
+links**. Network limits also apply to optional Finder backend HTTP requests;
+separate visible Edge windows and the optional local search service are not
+covered by this backend bandwidth cap. Closing Sandbox ends all in-memory data.
+
+No software can guarantee how a router, ISP, or destination will respond.
+Start with a small batch, check responsiveness, and use Stop at the first sign
+of network trouble. A large import will take longer than in older releases.
+The app does not contact HA/Kuma and writes no persistent diagnostic log.
 
 ## v2.8.6 — browser inspector compatibility and clearer diagnostics
 

@@ -8,7 +8,15 @@ export function passiveBrowserNeeded({ challenge = false, verification = false, 
 }
 
 export function outboundRequestSpacingMs(pressure = 'normal') {
-  if (pressure === 'throttled') return 550;
-  if (pressure === 'elevated') return 300;
-  return 180;
+  if (pressure === 'throttled') return 1800;
+  if (pressure === 'elevated') return 900;
+  return 500;
+}
+
+// A fresh connection to the same source receives extra spacing.  These limits
+// apply to all backend request kinds, including thumbnails and Finder requests.
+export function perHostRequestSpacingMs(pressure = 'normal') {
+  if (pressure === 'throttled') return 4500;
+  if (pressure === 'elevated') return 3000;
+  return 1750;
 }

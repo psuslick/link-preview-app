@@ -18,13 +18,14 @@ import "./App.css";
 import { extractVideoUrls, videoUrlIdentity } from "./url-identity.js";
 import { normalizeExcludedDomain, excludeUrls } from "./domain-exclusions.js";
 import { shouldContinueHostProbes } from "./preview-batch-policy.js";
+import { IncrementalPreviewRecovery } from "./incremental-preview-recovery.js";
 import { buildSafePreviewDiagnosticReport } from "./safe-preview-diagnostics.js";
 import { pendingSiteRecoveryItems, siteRecoveryDelayMs, recoveryFailureCount } from "./site-recovery-policy.js";
 import { filterPreviewsByThumbnail, thumbnailCandidates, thumbnailSourceKey } from "./preview-visibility.js";
 import { finderVisibleGroups } from "./finder-visual-rank.js";
 
-const CLIENT_CONCURRENCY = 4;
-const BROWSER_FALLBACK_CONCURRENCY = 1;
+const CLIENT_CONCURRENCY = 2; // Leaves room for one incremental browser-recovery worker.
+const BROWSER_FALLBACK_CONCURRENCY = 1; // Never more than one unattended Edge fallback.
 const HOST_FALLBACK_SAMPLE_LIMIT = 3; // Cap independent page probes before deferring a uniformly blocked host.
 const SITE_RECOVERY_BASE_DELAY_MS = 850; // A single sequential site session, paced between attempts.
 const SITE_RECOVERY_MAX_CONSECUTIVE_FAILURES = 3;
@@ -173,11 +174,12 @@ function LazyThumbnail({ sources, sourceUrl, title, allowRemoteImages = true, on
   );
 }
 
-async function runPool(items, worker, concurrency = CLIENT_CONCURRENCY) {
+async function runPool(items, worker, concurrency = CLIENT_CONCURRENCY, shouldStop = () => false) {
   let nextIndex = 0;
   const count = Math.min(concurrency, items.length);
   const workers = Array.from({ length: count }, async () => {
     while (true) {
+      if (shouldStop()) return;
       const current = nextIndex;
       nextIndex += 1;
       if (current >= items.length) return;
@@ -284,6 +286,8 @@ function App() {
   const [exhaustedThumbnailKeys, setExhaustedThumbnailKeys] = useState({});
   const [selected, setSelected] = useState(() => new Set());
   const [processing, setProcessing] = useState(false);
+  const stopRequestedRef = useRef(false);
+  const activeRecoveryRef = useRef(null);
   const [importSummary, setImportSummary] = useState(null);
   const [copyStatus, setCopyStatus] = useState("");
   const [activeTab, setActiveTab] = useState("previews");
@@ -548,6 +552,9 @@ function App() {
       `Current DNS queue: ${dns.queued ?? 0}`,
       `Current DNS avg latency: ${dns.averageLatencyMs ?? 0} ms`,
       `Current HTTP active/queued: ${http.active ?? 0}/${http.queued ?? 0}`,
+      `Backend byte cap (KiB/s): ${Math.round((traffic.byteBudget?.bytesPerSecond || 0) / 1024)}`,
+      `Request start gap (ms): ${traffic.outboundStartGapMs ?? 0}`,
+      `Same-site start gap (ms): ${traffic.perHostStartGapMs ?? 0}`,
       `Observed response MB (last minute): ${((traffic.observedBytesLastMinute || 0) / 1048576).toFixed(2)}`,
       `Backend HTTP MB (session): ${((traffic.backendResponseBytesTotal || 0) / 1048576).toFixed(2)}`,
       `Backend image MB (session): ${((traffic.backendImageBytesTotal || 0) / 1048576).toFixed(2)}`,
@@ -685,110 +692,90 @@ function App() {
     }));
   }
 
+  function stopAfterCurrentRequests() {
+    stopRequestedRef.current = true;
+    activeRecoveryRef.current?.stopAfterCurrent();
+    setCopyStatus("Stopping after current requests. Unstarted links remain in the workspace.");
+  }
+
+  async function resumeUnstartedLinks() {
+    if (processing || !workspaceLoaded) return;
+    const unstarted = previews.filter((item) => item.state === "queued");
+    if (unstarted.length) await processItems(unstarted);
+  }
+
   async function processItems(items, { forceReachability = false } = {}) {
     if (!items.length) return;
+    stopRequestedRef.current = false;
     setProcessing(true);
-    const browserFallbackItems = [];
     const siteSessionItems = [];
+    const recovery = new IncrementalPreviewRecovery({
+      hostKey: (item) => siteKeyFor(item.url),
+      shouldContinue: shouldContinueHostProbes,
+      maxProbes: HOST_FALLBACK_SAMPLE_LIMIT,
+      betweenAttemptsMs: 900,
+      run: async (item) => {
+        patchPreview(item.id, { state: "loading", error: null, method: "edge-fallback-queued" });
+        const result = await fetchPreview(item.url, {
+          allowBrowserFallback: true, privacy,
+          forceReachability: forceReachability && Boolean(item.deadLink)
+        });
+        patchPreview(item.id, {
+          ...result, browserFallbackQueued: false,
+          state: result.clientOk ? "ready" : "failed",
+          error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
+        });
+        if (result.clientOk && needsAuthorizedSiteRetry(result)) siteSessionItems.push({ ...item, ...result });
+        return result;
+      },
+      onDeferred: async (item, sampleCount) => {
+        // A same-site timeout is not proof that siblings are inaccessible.
+        // Preserve them for explicit recovery rather than hammering the host.
+        patchPreview(item.id, {
+          browserFallbackQueued: false,
+          browserFallbackSkippedReason: "same_host_public_probe_unresolved",
+          siteSessionRecommended: true,
+          authorizationState: "needs-attention",
+          authorizationMessage: `Public browser recovery paused after ${sampleCount} unsuccessful same-site probes to protect network responsiveness. You may retry later.`
+        });
+      }
+    });
+    activeRecoveryRef.current = recovery;
+    // Begin consuming as soon as the first HTTP-only miss is discovered.
+    // The frontend keeps only two ordinary preview workers running, so this
+    // worker does not increase concurrent load compared with the old four.
+    const recoveryWorker = privacy.browserFallback ? recovery.drain() : Promise.resolve();
     try {
       await runPool(items, async (item) => {
         patchPreview(item.id, { state: "loading", error: null });
-        const result = await fetchPreview(item.url, { allowBrowserFallback: false, privacy, forceReachability: forceReachability && Boolean(item.deadLink) });
+        const result = await fetchPreview(item.url, {
+          allowBrowserFallback: false, privacy,
+          forceReachability: forceReachability && Boolean(item.deadLink)
+        });
         patchPreview(item.id, {
           ...result,
           browserFallbackQueued: Boolean(result.clientOk && result.needsBrowserFallback && privacy.browserFallback),
           state: result.clientOk ? "ready" : "failed",
           error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
         });
-        if (result.clientOk && result.needsBrowserFallback) browserFallbackItems.push(item);
+        if (result.clientOk && result.needsBrowserFallback && privacy.browserFallback && !stopRequestedRef.current) recovery.add(item);
         else if (result.clientOk && needsAuthorizedSiteRetry(result)) siteSessionItems.push({ ...item, ...result });
-      });
-
-      if (privacy.browserFallback && browserFallbackItems.length) {
-        // Probe only one URL per host with unattended Edge first. If that representative
-        // shows the site needs an interactive session, open/recover that site once and
-        // send all sibling URLs through the reusable authorized profile instead of
-        // timing out Edge separately for every video on the same domain.
-        const fallbackGroups = new Map();
-        for (const item of browserFallbackItems) {
-          const host = siteKeyFor(item.url) || item.url;
-          if (!fallbackGroups.has(host)) fallbackGroups.set(host, []);
-          fallbackGroups.get(host).push(item);
-        }
-        const remainingFallbackItems = [];
-        for (const [host, hostItems] of fallbackGroups) {
-          // A single difficult page is not proof that every other URL on this host
-          // is behind the same interstitial. Sample a few *distinct* URLs, not
-          // just the first. Stop after a successful public preview; otherwise
-          // defer the remainder to avoid hammering an inaccessible site.
-          let sampleCount = 0;
-          let foundWorkingPublicPreview = false;
-          for (const item of hostItems.slice(0, HOST_FALLBACK_SAMPLE_LIMIT)) {
-            sampleCount += 1;
-            patchPreview(item.id, { state: "loading", error: null, method: "edge-fallback-queued" });
-            const result = await fetchPreview(item.url, { allowBrowserFallback: true, privacy, forceReachability: forceReachability && Boolean(item.deadLink) });
-            patchPreview(item.id, {
-              ...result,
-              browserFallbackQueued: false,
-              state: result.clientOk ? "ready" : "failed",
-              error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
-            });
-            if (result.clientOk && result.image) {
-              foundWorkingPublicPreview = true;
-              break;
-            }
-            if (result.clientOk && needsAuthorizedSiteRetry(result)) siteSessionItems.push({ ...item, ...result });
-            // Known verification/challenge responses and broken browser tooling
-            // should not trigger more attempts against the same host.
-            if (!shouldContinueHostProbes(result, sampleCount, HOST_FALLBACK_SAMPLE_LIMIT)) break;
-          }
-          const rest = hostItems.slice(sampleCount);
-          if (foundWorkingPublicPreview) {
-            // The host can serve public thumbnails; do not suppress its other
-            // video URLs merely because an earlier page was blocked.
-            remainingFallbackItems.push(...rest);
-          } else {
-            // Bound the cost when several distinct pages on this host could not
-            // expose public metadata, while keeping retries explicitly available.
-            for (const sibling of rest) {
-              patchPreview(sibling.id, {
-                browserFallbackQueued: false,
-                browserFallbackSkippedReason: "same_host_public_probe_unresolved",
-                siteSessionRecommended: true,
-                authorizationState: "needs-attention",
-                authorizationMessage: `No thumbnail found on ${sampleCount} independent ${host} pages. Additional browser probes were paused to protect network responsiveness; open a site session or retry this item.`
-              });
-            }
-          }
-        }
-
-        if (remainingFallbackItems.length) {
-          await runPool(remainingFallbackItems, async (item) => {
-            patchPreview(item.id, { state: "loading", error: null, method: "edge-fallback-queued" });
-            const result = await fetchPreview(item.url, { allowBrowserFallback: true, privacy, forceReachability: forceReachability && Boolean(item.deadLink) });
-            patchPreview(item.id, {
-              ...result,
-              browserFallbackQueued: false,
-              state: result.clientOk ? "ready" : "failed",
-              error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
-            });
-            if (result.clientOk && needsAuthorizedSiteRetry(result)) siteSessionItems.push({ ...item, ...result });
-          }, BROWSER_FALLBACK_CONCURRENCY);
-        }
-      }
+      }, CLIENT_CONCURRENCY, () => stopRequestedRef.current);
     } finally {
-      setProcessing(false);
-      // The automated browser pass is over; never leave stale queued indicators
-      // on cards that could not be processed. The link remains retryable.
-      setPreviews((current) => current.map((item) => item.browserFallbackQueued
-        ? { ...item, browserFallbackQueued: false }
-        : item));
-      for (const item of siteSessionItems) {
-        patchPreview(item.id, {
-          siteSessionRecommended: true,
-          authorizationState: "needs-attention",
-          authorizationMessage: `This preview may need a reusable site session for ${siteKeyFor(item.url)}. Open it manually when convenient; no automatic retry will run.`
-        });
+      recovery.finishAdding();
+      try { await recoveryWorker; } finally {
+        activeRecoveryRef.current = null;
+        setProcessing(false);
+        // The automated browser pass is over; never leave stale queued indicators.
+        setPreviews((current) => current.map((item) => item.browserFallbackQueued
+          ? { ...item, browserFallbackQueued: false } : item));
+        for (const item of siteSessionItems) {
+          patchPreview(item.id, {
+            siteSessionRecommended: true,
+            authorizationState: "needs-attention",
+            authorizationMessage: "This preview may need a reusable site session. Open it manually when convenient."
+          });
+        }
       }
     }
   }
@@ -1209,8 +1196,9 @@ function App() {
           <p className="subtitle">Paste hundreds of video links. Preview and version-finder traffic are queued and rate-limited.</p>
         </div>
         <div className="topbar-statuses">
-          <div className="limit-badge">{CLIENT_CONCURRENCY} preview workers · {BROWSER_FALLBACK_CONCURRENCY} browser fallback</div>
+          <div className="limit-badge" title="Progressive recovery uses one separate browser worker alongside two ordinary preview workers, all rate-limited">{CLIENT_CONCURRENCY} preview workers + {BROWSER_FALLBACK_CONCURRENCY} paced browser recovery</div>
           {networkState?.traffic && <div className="limit-badge" title="Aggregate backend HTTP and headless Edge proxy response bytes in the previous 60 seconds, excluding visible Edge windows and local search service">Observed {((networkState.traffic.observedBytesLastMinute || 0) / 1048576).toFixed(1)} MB/min</div>}
+          {networkState?.traffic?.byteBudget && <div className="limit-badge" title="Sustained backend response rate limit; isolated browser helper has a separate smaller cap. Does not cover visible Edge or the local search server">Backend cap {Math.round(networkState.traffic.byteBudget.bytesPerSecond / 1024)} KiB/s</div>}
           {networkState?.dns && <div className={`limit-badge dns-badge ${networkState.dns.pressure || "normal"}`} title={`DNS: ${networkState.dns.active} active, ${networkState.dns.queued} queued, ${networkState.dns.averageLatencyMs} ms average, ${networkState.dns.errors} errors`}>DNS {networkState.dns.pressure || "normal"} · {networkState.dns.recentFreshLookupsPerSecond ?? 0}/s · cache {networkState.dns.cacheHitPercent ?? 0}%</div>}
           {finderStats.total > 0 && <div className="limit-badge finder-badge">Finder: {finderStats.running} running · {finderStats.queued} queued</div>}
         </div>
@@ -1243,6 +1231,8 @@ function App() {
         <form onSubmit={handleSubmit} className="input-form">
           <textarea placeholder="Paste video URLs here — one per line or separated by whitespace…" value={inputText} onChange={(event) => setInputText(event.target.value)} className="multi-input" disabled={processing} />
           <button type="submit" className="primary-button" disabled={processing || !inputText.trim()}>{processing ? "Processing…" : "Create previews"}</button>
+          {processing && <button type="button" onClick={stopAfterCurrentRequests} disabled={stopRequestedRef.current} title="Stops scheduling further outbound work. Already started requests will finish normally.">Stop after current requests</button>}
+          {!processing && previews.some((item) => item.state === "queued") && <button type="button" onClick={resumeUnstartedLinks}>Resume unstarted links</button>}
         </form>
         {importSummary && (
           <div className="import-summary">

@@ -18,7 +18,7 @@ test('restricted status can attempt passive metadata with no prior verification'
   assert.equal(passiveBrowserNeeded({ restrictedStatus: true }), true);
 });
 test('DNS pressure slows down all backend request starts', () => {
-  assert.equal(outboundRequestSpacingMs('normal'), 180);
+  assert.equal(outboundRequestSpacingMs('normal'), 500);
   assert.ok(outboundRequestSpacingMs('elevated') > outboundRequestSpacingMs('normal'));
   assert.ok(outboundRequestSpacingMs('throttled') > outboundRequestSpacingMs('elevated'));
 });
