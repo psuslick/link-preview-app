@@ -55,6 +55,7 @@ test('legacy failure retains only fixed, privacy-safe reason/stage categories', 
 test('restored workspace clears abandoned browser queues without initiating browser requests', () => {
   assert.match(frontend, /const restored = \(state\.previews \|\| \[\]\)\.map\(\(item\) => \{/);
   assert.match(frontend, /browserFallbackQueued: false/);
-  assert.match(frontend, /interrupted \? \{ state: "failed"/);
+  assert.match(frontend, /interrupted \? \{ state: "queued"/);
+  assert.match(frontend, /interruptedByReload: true/);
   assert.match(frontend, /The automated browser pass is over; never leave stale queued indicators/);
 });

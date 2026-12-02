@@ -3,14 +3,14 @@
 // Fixed histogram buckets guarantee bounded memory even for enormous imports.
 export const TIMING_NAMES = Object.freeze([
   'http_total', 'http_cooldown', 'http_image_queue', 'http_global_queue',
-  'http_host_queue', 'http_start_pace', 'http_headers', 'http_body',
+  'http_host_queue', 'http_start_pace', 'http_headers', 'http_headers_failed', 'http_body',
   'http_body_budget', 'browser_queue', 'browser_attempt', 'browser_launch',
   'browser_debugger', 'browser_navigation', 'browser_poster_wait',
   'browser_legacy', 'preview_total'
 ]);
 const CUTS = Object.freeze([0, 5, 10, 25, 50, 100, 200, 350, 500, 750, 1000, 1500,
   2500, 4000, 6000, 9000, 15000, 25000, 40000, 60000, 120000, 300000]);
-const ALLOWED_COUNTERS = new Set(['http_requests', 'http_timeouts', 'http_429_503', 'browser_started', 'browser_success', 'browser_no_poster', 'browser_failed', 'image_proxy_success', 'image_proxy_failure']);
+const ALLOWED_COUNTERS = new Set(['http_requests', 'http_attempts', 'http_timeouts', 'http_timeout_headers', 'http_timeout_body', 'http_retry_attempts', 'host_root_checks_avoided', 'http_429_503', 'browser_started', 'browser_success', 'browser_no_poster', 'browser_failed', 'image_proxy_success', 'image_proxy_failure']);
 
 export class AggregatePerformanceMetrics {
   constructor() {

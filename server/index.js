@@ -22,6 +22,7 @@ import { headHasThumbnailMetadata, isGenericGateTitle, isManualVerificationPage,
 import { inlinePosterUrls } from "./script-poster-policy.js";
 import { passiveBrowserNeeded, outboundRequestSpacingMs, perHostRequestSpacingMs } from "./preview-runtime-policy.js";
 import { ByteRateBudget } from "./traffic-budget.js";
+import { isHardHostUnreachableError, shouldProbeHostRoots } from "./host-reachability-policy.js";
 import { AggregatePerformanceMetrics } from "./performance-metrics.js";
 
 const PORT = 3000;
@@ -347,14 +348,6 @@ function isNetworkUnavailableError(value) {
   return /(?:enotfound|eai_again|econnrefused|econnreset|enetunreach|ehostunreach|request_timeout|socket hang up|network timeout|tls|certificate|fetch failed)/.test(text);
 }
 
-// Only hard address/routing failures are strong enough to quarantine an entire host.
-// Timeouts, TLS/certificate problems, resets and generic fetch failures can all happen
-// transiently or because a site dislikes our lightweight client; those remain "unknown".
-function isHardHostUnreachableError(value) {
-  const text = String(value || "").toLowerCase();
-  return /(?:enotfound|econnrefused|enetunreach|ehostunreach|name[_ -]?not[_ -]?resolved|no such host)/.test(text);
-}
-
 function clearReachabilityState(rawUrl) {
   const key = reachabilityKey(rawUrl);
   if (!key) return;
@@ -368,6 +361,19 @@ async function confirmHostReachability(rawUrl, triggerResult = null, { force = f
   const existing = reachabilityStateFor(target.toString());
   if (existing) return existing;
   if (hostReachabilityChecks.has(key)) return await hostReachabilityChecks.get(key);
+
+  // No amount of root probing can classify an original request timeout, TLS
+  // failure, socket reset, or temporary transport error as a *dead host*.
+  // Previously we still tried two root URLs for these failures, consuming up
+  // to 12 extra seconds and multiple requests per new host for no evidence.
+  // Keep the original URL eligible for a deliberate later retry; never mark
+  // the host dead or cache this unknown outcome as a failure.
+  const triggerHardFailure = shouldProbeHostRoots(triggerResult);
+  if (!triggerHardFailure) {
+    performanceMetrics.count('host_root_checks_avoided');
+    return { state: 'unknown', host: key, until: Date.now() + 60_000,
+      attempts: [], reason: 'transient_or_unconfirmed' };
+  }
 
   const check = (async () => {
     const schemes = target.protocol === "https:" ? ["https:", "http:"] : ["http:", "https:"];
@@ -394,7 +400,6 @@ async function confirmHostReachability(rawUrl, triggerResult = null, { force = f
     const first = await runRound(1);
     if (first.state) return first.state;
 
-    const triggerHardFailure = triggerResult?.status === 0 && isHardHostUnreachableError(triggerResult?.error);
     const firstRoundAllHard = first.roundAttempts.length > 0 && first.roundAttempts.every((item) => item.status === 0 && isHardHostUnreachableError(item.error));
 
     // Never quarantine a host because of a timeout/reset/TLS problem or a single failed
@@ -434,7 +439,7 @@ async function fetchHostAwareInitialHtml(targetUrl, { forceReachability = false 
   const known = reachabilityStateFor(targetUrl);
   if (known?.state === "dead") return { deadState: known, htmlResult: null };
   if (known?.state === "alive" || !key) {
-    return { deadState: null, htmlResult: await fetchBounded(targetUrl, { kind: "html" }) };
+    return { deadState: null, htmlResult: await fetchBounded(targetUrl, { kind: "html", retries: 0 }) };
   }
 
   // For a previously-unknown host, allow only one URL to establish whether the
@@ -445,14 +450,17 @@ async function fetchHostAwareInitialHtml(targetUrl, { forceReachability = false 
     await existingFlight.catch(() => {});
     const after = reachabilityStateFor(targetUrl);
     if (after?.state === "dead") return { deadState: after, htmlResult: null };
-    return { deadState: null, htmlResult: await fetchBounded(targetUrl, { kind: "html" }) };
+    return { deadState: null, htmlResult: await fetchBounded(targetUrl, { kind: "html", retries: 0 }) };
   }
 
   let releaseFlight;
   const flight = new Promise((resolve) => { releaseFlight = resolve; });
   hostFirstRequestFlights.set(key, flight);
   try {
-    const htmlResult = await fetchBounded(targetUrl, { kind: "html" });
+    // One bounded first-pass request per imported link. An automatic retry of a
+    // nine-second timeout was doubling work while remote sites were unresponsive.
+    // A user-initiated Retry remains available without reusing a stale result.
+    const htmlResult = await fetchBounded(targetUrl, { kind: "html", retries: 0 });
     if (htmlResult.status > 0) {
       hostReachability.set(key, { state: "alive", host: key, until: Date.now() + HOST_ALIVE_TTL_MS, attempts: [{ url: targetUrl, status: htmlResult.status, error: null }] });
       return { deadState: null, htmlResult };
@@ -744,6 +752,8 @@ async function fetchBoundedUnmeasured(
       performanceMetrics.observe('http_host_queue', performance.now() - slotStarted);
       const controller = new AbortController();
       let timer;
+      let requestPhase = 'headers';
+      let headersStarted = 0;
 
       try {
         // Reserve a start time only after obtaining a bounded network slot.
@@ -751,7 +761,8 @@ async function fetchBoundedUnmeasured(
         // start times even if the browser tab is then closed or processing stops.
         await paceOutboundStart(hostname);
         timer = setTimeout(() => controller.abort(), timeoutMs);
-        const headersStarted = performance.now();
+        headersStarted = performance.now();
+        performanceMetrics.count('http_attempts');
         const response = await fetch(currentUrl, {
           method: "GET",
           redirect: "manual",
@@ -760,6 +771,7 @@ async function fetchBoundedUnmeasured(
           headers: browserLikeHeaders(kind, headers)
         });
         performanceMetrics.observe('http_headers', performance.now() - headersStarted);
+        requestPhase = 'body';
         if (response.status === 429 || response.status === 503) performanceMetrics.count('http_429_503');
 
         if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -819,7 +831,13 @@ async function fetchBoundedUnmeasured(
         };
       } catch (error) {
         lastError = error;
-        if (error?.name === 'AbortError') performanceMetrics.count('http_timeouts');
+        if (headersStarted && requestPhase === 'headers') {
+          performanceMetrics.observe('http_headers_failed', performance.now() - headersStarted);
+        }
+        if (error?.name === 'AbortError') {
+          performanceMetrics.count('http_timeouts');
+          performanceMetrics.count(requestPhase === 'body' ? 'http_timeout_body' : 'http_timeout_headers');
+        }
         if (attempt >= retries || String(error?.message).includes("private_network")) {
           return {
             ok: false,
@@ -831,6 +849,7 @@ async function fetchBoundedUnmeasured(
             truncated: false
           };
         }
+        performanceMetrics.count('http_retry_attempts');
         await sleep(300 * 2 ** attempt + Math.floor(Math.random() * 250));
       } finally {
         clearTimeout(timer);
@@ -3492,7 +3511,7 @@ app.get("/api/network-status", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
-    version: "2.8.8",
+    version: "2.8.9",
     limits: {
       globalNetwork: GLOBAL_NETWORK_LIMIT,
       perHostNetwork: PER_HOST_NETWORK_LIMIT,
@@ -3721,7 +3740,7 @@ app.get("/api/preview", previewHandler);
 app.post("/api/preview", previewHandler);
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Video preview engine v2.8.8 listening on http://127.0.0.1:${PORT}`);
+  console.log(`Video preview engine v2.8.9 listening on http://127.0.0.1:${PORT}`);
   console.log(`Network limits: ${GLOBAL_NETWORK_LIMIT} global / ${PER_HOST_NETWORK_LIMIT} per host.`);
   console.log(`DNS governor: ${DNS_BASE_RATE_PER_SECOND}/s base, ${DNS_MAX_RATE_PER_SECOND}/s max, burst ${DNS_BURST}, ${DNS_CACHE_TTL_MS / 1000}s validated cache.`);
   console.log(`Edge fallback: ${BROWSER_FALLBACK_LIMIT} isolated helper worker; helper proxy limit ${BROWSER_PROXY_NETWORK_LIMIT}.`);

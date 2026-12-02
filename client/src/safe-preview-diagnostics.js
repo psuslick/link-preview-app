@@ -37,13 +37,13 @@ function httpStatusCategory(status) {
 // arbitrary keys in a user-copyable report.
 const SAFE_SERVER_TIMINGS = [
   'http_total', 'http_cooldown', 'http_image_queue', 'http_global_queue',
-  'http_host_queue', 'http_start_pace', 'http_headers', 'http_body',
+  'http_host_queue', 'http_start_pace', 'http_headers', 'http_headers_failed', 'http_body',
   'http_body_budget', 'browser_queue', 'browser_attempt', 'browser_launch',
   'browser_debugger', 'browser_navigation', 'browser_poster_wait',
   'browser_legacy', 'preview_total'
 ];
 const SAFE_SERVER_COUNTERS = [
-  'http_requests', 'http_timeouts', 'http_429_503', 'browser_started',
+  'http_requests', 'http_attempts', 'http_timeouts', 'http_timeout_headers', 'http_timeout_body', 'http_retry_attempts', 'host_root_checks_avoided', 'http_429_503', 'browser_started',
   'browser_success', 'browser_no_poster', 'browser_failed',
   'image_proxy_success', 'image_proxy_failure'
 ];
@@ -62,7 +62,7 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
   const preflightFailures = Object.fromEntries(FALLBACK_CATEGORIES.map((name) => [`fallbackPreflightFailure_${name}`, 0]));
   const preflightStages = Object.fromEntries([...BROWSER_STAGES, 'unreported'].map((name) => [`fallbackPreflightStage_${name}`, 0]));
   const statuses = Object.fromEntries(["http200", "http401_403", "http404_410", "http429_503", "httpOther", "httpUnknown"].map((name) => [`missing_${name}`, 0]));
-  const counts = { total: previews.length, thumb: 0, withoutThumb: 0, queued: 0, loading: 0, ready: 0, failed: 0,
+  const counts = { total: previews.length, thumb: 0, withoutThumb: 0, missingCompleted: 0, missingUnprocessed: 0, queued: 0, loading: 0, ready: 0, failed: 0,
     fallbackQueued: 0, fallbackAttempted: 0, fallbackUsed: 0, fallbackAttemptedWithoutImage: 0,
     fallbackNotAttemptedWithoutImage: 0, skippedByHostPolicy: 0,
     verificationDetected: 0, sessionRecommended: 0, approvedSession: 0,
@@ -73,7 +73,14 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     if (KEYS.includes(item.state)) counts[item.state]++;
     const hasImage = Boolean(item.image || item.images?.length);
     if (hasImage) counts.thumb++;
-    else { counts.withoutThumb++; statuses[`missing_${httpStatusCategory(item.upstreamStatus)}`]++; }
+    else {
+      counts.withoutThumb++;
+      if (item.state === 'queued' || item.state === 'loading') counts.missingUnprocessed++;
+      else {
+        counts.missingCompleted++;
+        statuses[`missing_${httpStatusCategory(item.upstreamStatus)}`]++;
+      }
+    }
     if (METHODS.includes(item.method)) methods[item.method]++;
     if (item.browserFallbackQueued) counts.fallbackQueued++;
     if (item.browserFallbackAttempted) {
@@ -94,7 +101,7 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     if (item.upstreamStatus === 200 && !hasImage) counts.http200NoThumb++;
     if (item.passiveBodyRead) counts.htmlBodyRead++;
     if (item.passiveBodyRetry) counts.extraHtmlFetch++;
-    if (item.error === "Interrupted by app-tab reload; use Retry failed to resume.") counts.interruptedByReload++;
+    if (item.interruptedByReload || item.error === "Interrupted by app-tab reload; use Retry failed to resume.") counts.interruptedByReload++;
     if (Number.isFinite(item.clientMs)) { totalClientMs += item.clientMs; timed++; clientElapsed.push(item.clientMs); }
   }
   const dns = networkState?.dns || {}, http = networkState?.http || {}, traffic = networkState?.traffic || {};
@@ -111,7 +118,7 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     return `clientTiming_${key}: n=${safeInt(value.count)} sampled=${safeInt(value.sampled)} p50=${safeInt(value.p50Ms)}ms p95=${safeInt(value.p95Ms)}ms`;
   });
   return [
-    "Link Preview App v2.8.8 — privacy-safe diagnostic summary",
+    "Link Preview App v2.8.9 — privacy-safe diagnostic summary",
     `Capture time: ${capturedAt.toISOString()}`,
     `Workspace: ${workspaceLoaded ? "ready" : "restoring"}`,
     `Processing: ${processing ? "active" : "idle"}`,

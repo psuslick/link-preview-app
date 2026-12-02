@@ -58,7 +58,7 @@ test('time breakdown does not echo private per-link data or arbitrary labels fro
     },
     workspaceLoaded: true
   });
-  assert.match(report, /v2\.8\.8/);
+  assert.match(report, /v2\.8\.9/);
   assert.match(report, /Preview client p95: 320 ms/);
   assert.match(report, /timing_http_total: n=9 p50<=200ms p95<=6000ms/);
   assert.match(report, /clientTiming_image_loaded: n=3 sampled=3 p50=200ms p95=350ms/);

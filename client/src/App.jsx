@@ -354,7 +354,10 @@ function App() {
           return {
             ...item,
             browserFallbackQueued: false,
-            ...(interrupted ? { state: "failed", error: "Interrupted by app-tab reload; use Retry failed to resume." } : {})
+            // A discarded/reloaded tab cannot safely resume network traffic
+            // unattended. Preserve the work as queued for explicit resumption,
+            // rather than marking every in-flight video as a failure.
+            ...(interrupted ? { state: "queued", error: null, interruptedByReload: true } : {})
           };
         });
         setPreviews(restored);
@@ -764,7 +767,7 @@ function App() {
     try {
       await runPool(items, async (item) => {
         clientTimingRef.current.observe('initial_queue_wait', Date.now() - batchQueuedAt);
-        patchPreview(item.id, { state: "loading", error: null });
+        patchPreview(item.id, { state: "loading", error: null, interruptedByReload: false });
         const result = await fetchPreview(item.url, {
           allowBrowserFallback: false, privacy,
           forceReachability: forceReachability && Boolean(item.deadLink)
@@ -1249,7 +1252,7 @@ function App() {
           <textarea placeholder="Paste video URLs here — one per line or separated by whitespace…" value={inputText} onChange={(event) => setInputText(event.target.value)} className="multi-input" disabled={processing} />
           <button type="submit" className="primary-button" disabled={processing || !inputText.trim()}>{processing ? "Processing…" : "Create previews"}</button>
           {processing && <button type="button" onClick={stopAfterCurrentRequests} disabled={stopRequestedRef.current} title="Stops scheduling further outbound work. Already started requests will finish normally.">Stop after current requests</button>}
-          {!processing && previews.some((item) => item.state === "queued") && <button type="button" onClick={resumeUnstartedLinks}>Resume unstarted links</button>}
+          {!processing && previews.some((item) => item.state === "queued") && <button type="button" onClick={resumeUnstartedLinks}>Resume {previews.filter((item) => item.state === "queued").length} unstarted links</button>}
         </form>
         {importSummary && (
           <div className="import-summary">

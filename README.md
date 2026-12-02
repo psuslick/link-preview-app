@@ -1,4 +1,4 @@
-# Link Preview App — complete v2.8.8 source tree
+# Link Preview App — complete v2.8.9 source tree
 
 This is the **complete application source tree**, assembled from the supplied
 `link-preview-app.zip` and the v2.7.6 source, followed by the v2.7.7, v2.7.8 and v2.7.9 preview improvements, v2.8.0 workspace recovery, and v2.8.1 full same-site recovery. The Git history (`.git/`) and
@@ -56,6 +56,32 @@ link lists in this repository or in the host-mapped payload. The app does not
 integrate with HA/Kuma. The launcher allows clipboard redirection because the
 user's workflow involves copying links; it is an intentional host/Sandbox
 interaction.
+
+## v2.8.9 — faster failure handling and resumable interrupted work
+
+The v2.8.8 aggregate timing report identified excessive timeouts and reload-
+interrupted work. This release makes one bounded first-pass HTML request per
+link instead of immediately repeating a 9-second timeout. Explicit user
+retries remain available. Non-conclusive transport errors (including request
+timeouts and TLS failures) no longer trigger multiple root-path probes that
+cannot prove a host is dead. Rigorous two-round host confirmation remains for
+hard DNS/connect failures, and a single HTTP 404/410 still requires separate
+URL-level confirmation before dead-link classification.
+
+When Edge reloads/discards the app tab, interrupted previews return as queued,
+not failed. The user can explicitly select **Resume N unstarted links**;
+no requests restart automatically. The privacy-safe report separates completed
+missing images from unfinished links and breaks out HTTP timeouts before versus
+after response headers, along with retry and skipped-root-probe counts. The
+new metrics use closed category allowlists and remain entirely in Sandbox RAM.
+
+The two normal workers, one browser worker, DNS governor, 4 global/1 per-host
+backend HTTP limit, 512 KiB/s transfer limit, and 500 ms/1,750 ms pacing are
+**unchanged**. Fewer wasted requests improve responsiveness without raising
+traffic ceilings. This does not claim to fix externally restricted pages or
+establish the cause of a user's router/ISP slowdown; test in Windows Sandbox.
+
+See [v2.8.9 build notes](docs/releases/BUILD-STATUS-v2.8.9.md).
 
 ## v2.8.8 — memory-only performance breakdown
 
