@@ -20,6 +20,7 @@ import { normalizeExcludedDomain, excludeUrls } from "./domain-exclusions.js";
 import { shouldContinueHostProbes } from "./preview-batch-policy.js";
 import { IncrementalPreviewRecovery } from "./incremental-preview-recovery.js";
 import { buildSafePreviewDiagnosticReport } from "./safe-preview-diagnostics.js";
+import { createSafeTimingSeries } from "./safe-timing-series.js";
 import { pendingSiteRecoveryItems, siteRecoveryDelayMs, recoveryFailureCount } from "./site-recovery-policy.js";
 import { filterPreviewsByThumbnail, thumbnailCandidates, thumbnailSourceKey } from "./preview-visibility.js";
 import { finderVisibleGroups } from "./finder-visual-rank.js";
@@ -116,8 +117,9 @@ function formatDuration(seconds) {
   return `${minutes}:${String(secs).padStart(2, "0")}`;
 }
 
-function LazyThumbnail({ sources, sourceUrl, title, allowRemoteImages = true, onExhausted, onLoaded }) {
+function LazyThumbnail({ sources, sourceUrl, title, allowRemoteImages = true, onExhausted, onLoaded, onAttemptFailed }) {
   const holderRef = useRef(null);
+  const loadStartedRef = useRef(null);
   // Parents may pass a new array object every render. Depend on values so
   // unrelated status updates don't reset loading or restart image requests.
   const sourcesKey = thumbnailSourceKey(sources);
@@ -144,6 +146,10 @@ function LazyThumbnail({ sources, sourceUrl, title, allowRemoteImages = true, on
 
   const current = candidates[candidateIndex] || null;
   const exhausted = candidates.length > 0 && candidateIndex >= candidates.length;
+  useEffect(() => {
+    loadStartedRef.current = shouldLoad && current ? performance.now() : null;
+  }, [shouldLoad, current]);
+  const imageElapsed = () => loadStartedRef.current === null ? 0 : Math.max(0, performance.now() - loadStartedRef.current);
   return (
     <div className="thumbnail-shell" ref={holderRef}>
       {allowRemoteImages && current && shouldLoad && !exhausted ? (
@@ -155,8 +161,9 @@ function LazyThumbnail({ sources, sourceUrl, title, allowRemoteImages = true, on
           loading="lazy"
           decoding="async"
           referrerPolicy="origin"
-          onLoad={(event) => { if (event.currentTarget.naturalWidth > 0) onLoaded?.(); }}
+          onLoad={(event) => { if (event.currentTarget.naturalWidth > 0) onLoaded?.(imageElapsed()); }}
           onError={() => {
+            onAttemptFailed?.(imageElapsed());
             if (candidateIndex + 1 >= candidates.length) onExhausted?.();
             setCandidateIndex((index) => index + 1);
           }}
@@ -311,6 +318,8 @@ function App() {
   const [searxngState, setSearxngState] = useState({ ok: false, status: 0, error: "not_checked", engineCount: 0, local: true });
   const [searxngBusy, setSearxngBusy] = useState(false);
   const [networkState, setNetworkState] = useState({ ok: false, dns: null, http: null });
+  const clientTimingRef = useRef(null);
+  if (!clientTimingRef.current) clientTimingRef.current = createSafeTimingSeries();
   const telemetryBaselineRef = useRef(null);
   const [sessionTelemetry, setSessionTelemetry] = useState(() => ({
     startedAt: Date.now(),
@@ -380,7 +389,11 @@ function App() {
     latestWorkspaceSnapshotRef.current = snapshot;
     const timer = window.setTimeout(() => saveWorkspaceSnapshot(snapshot), WORKSPACE_SAVE_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [workspaceLoaded, previews, finderJobs, selected, excludedDomains, inputText, collectedTabText, activeTab, sessionTelemetry, hideMissingThumbnails]);
+  // Frequent network-status polls update sessionTelemetry. Avoid resending the
+  // *entire* potentially 1000+ link workspace solely for a counter change.
+  // The latest aggregate counters are still included whenever real workspace
+  // state changes and triggers a normal RAM-only snapshot.
+  }, [workspaceLoaded, previews, finderJobs, selected, excludedDomains, inputText, collectedTabText, activeTab, hideMissingThumbnails]);
 
   function saveWorkspaceSnapshot(snapshot) {
     if (!snapshot) return;
@@ -527,7 +540,8 @@ function App() {
   }
 
   async function copySafePreviewDiagnostics() {
-    const report = buildSafePreviewDiagnosticReport({ previews, networkState, workspaceLoaded, processing });
+    const report = buildSafePreviewDiagnosticReport({ previews, networkState, workspaceLoaded, processing,
+      clientTiming: clientTimingRef.current.snapshot() });
     try {
       await navigator.clipboard.writeText(report);
       setCopyStatus("Copied privacy-safe diagnostic report — no links or content");
@@ -709,12 +723,14 @@ function App() {
     stopRequestedRef.current = false;
     setProcessing(true);
     const siteSessionItems = [];
+    const batchQueuedAt = Date.now();
     const recovery = new IncrementalPreviewRecovery({
       hostKey: (item) => siteKeyFor(item.url),
       shouldContinue: shouldContinueHostProbes,
       maxProbes: HOST_FALLBACK_SAMPLE_LIMIT,
       betweenAttemptsMs: 900,
       run: async (item) => {
+        if (Number.isFinite(item.recoveryQueuedAt)) clientTimingRef.current.observe('browser_queue_wait', Date.now() - item.recoveryQueuedAt);
         patchPreview(item.id, { state: "loading", error: null, method: "edge-fallback-queued" });
         const result = await fetchPreview(item.url, {
           allowBrowserFallback: true, privacy,
@@ -747,6 +763,7 @@ function App() {
     const recoveryWorker = privacy.browserFallback ? recovery.drain() : Promise.resolve();
     try {
       await runPool(items, async (item) => {
+        clientTimingRef.current.observe('initial_queue_wait', Date.now() - batchQueuedAt);
         patchPreview(item.id, { state: "loading", error: null });
         const result = await fetchPreview(item.url, {
           allowBrowserFallback: false, privacy,
@@ -758,7 +775,7 @@ function App() {
           state: result.clientOk ? "ready" : "failed",
           error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
         });
-        if (result.clientOk && result.needsBrowserFallback && privacy.browserFallback && !stopRequestedRef.current) recovery.add(item);
+        if (result.clientOk && result.needsBrowserFallback && privacy.browserFallback && !stopRequestedRef.current) recovery.add({ ...item, recoveryQueuedAt: Date.now() });
         else if (result.clientOk && needsAuthorizedSiteRetry(result)) siteSessionItems.push({ ...item, ...result });
       }, CLIENT_CONCURRENCY, () => stopRequestedRef.current);
     } finally {
@@ -1270,6 +1287,18 @@ function App() {
             </dl>
             <button type="button" className="telemetry-copy-button" onClick={copySessionSnapshot}>Copy aggregate snapshot</button>
             <button type="button" className="telemetry-copy-button" onClick={copySafePreviewDiagnostics}>Copy preview diagnostic report (no links)</button>
+            <div className="pipeline-summary">
+              <strong>Pipeline timings (aggregate, in-memory)</strong>
+              <small>Bucketed p95 bounds from completed requests; no request identity or page content. The image timing sample includes only thumbnails loaded in visible cards.</small>
+              <div className="pipeline-metrics">
+                <span>HTTP p95 <b>{networkState.performance?.timings?.http_total?.p95UpperMs ?? '—'} ms</b></span>
+                <span>Slot queue p95 <b>{networkState.performance?.timings?.http_global_queue?.p95UpperMs ?? '—'} ms</b></span>
+                <span>Pacing p95 <b>{networkState.performance?.timings?.http_start_pace?.p95UpperMs ?? '—'} ms</b></span>
+                <span>Transfer wait p95 <b>{networkState.performance?.timings?.http_body_budget?.p95UpperMs ?? '—'} ms</b></span>
+                <span>Browser p95 <b>{networkState.performance?.timings?.browser_attempt?.p95UpperMs ?? '—'} ms</b></span>
+                <span>Image load p95 <b>{clientTimingRef.current.snapshot().image_loaded.p95Ms ?? '—'} ms</b></span>
+              </div>
+            </div>
           </div>
           {networkState.dns.lastPressureReason && networkState.dns.pressure !== "normal" && <p>Adaptive throttle reason: {networkState.dns.lastPressureReason}. The app will ramp back up automatically after DNS recovers.</p>}
         </section>
@@ -1417,12 +1446,16 @@ function App() {
                           title={preview.title}
                           allowRemoteImages={privacy.remoteThumbnails}
                           onExhausted={() => setExhaustedThumbnailKeys((current) => ({ ...current, [preview.id]: thumbnailSourceKey(preview.images?.length ? preview.images : preview.image ? [preview.image] : []) }))}
-                          onLoaded={() => setExhaustedThumbnailKeys((current) => {
+                          onAttemptFailed={(elapsedMs) => clientTimingRef.current.observe('image_failed', elapsedMs)}
+                          onLoaded={(elapsedMs) => {
+                            clientTimingRef.current.observe('image_loaded', elapsedMs);
+                            setExhaustedThumbnailKeys((current) => {
                             if (!Object.hasOwn(current, preview.id)) return current;
                             const updated = { ...current };
                             delete updated[preview.id];
                             return updated;
-                          })}
+                          });
+                          }}
                         />
                       )}
                       <div className="preview-content">

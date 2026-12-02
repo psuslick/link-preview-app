@@ -1,4 +1,4 @@
-# Link Preview App — complete v2.8.7 source tree
+# Link Preview App — complete v2.8.8 source tree
 
 This is the **complete application source tree**, assembled from the supplied
 `link-preview-app.zip` and the v2.7.6 source, followed by the v2.7.7, v2.7.8 and v2.7.9 preview improvements, v2.8.0 workspace recovery, and v2.8.1 full same-site recovery. The Git history (`.git/`) and
@@ -56,6 +56,21 @@ link lists in this repository or in the host-mapped payload. The app does not
 integrate with HA/Kuma. The launcher allows clipboard redirection because the
 user's workflow involves copying links; it is an intentional host/Sandbox
 interaction.
+
+## v2.8.8 — memory-only performance breakdown
+
+This build adds aggregate numeric timing histograms for outbound requests,
+network queueing, pacing, transfer budget, browser stages and visible thumbnail
+loading. The **Copy preview diagnostic report** includes fixed-category counts
+and approximate p50/p95 timings, with no page-derived data. Numeric samples
+and histograms remain in disposable Sandbox RAM; no diagnostic log files are
+created. See [v2.8.8 build notes](docs/releases/BUILD-STATUS-v2.8.8.md).
+
+The workspace snapshot no longer resends an entire large link list solely
+because a network-status poll updates a diagnostic counter. The actual link,
+Finder and selection state still saves to Sandbox RAM as before. Network caps,
+request pacing, browser concurrency and bootstrap/launcher configuration have
+not been loosened or changed in this release.
 
 ## v2.8.7 — progressive recovery with conservative network protections
 

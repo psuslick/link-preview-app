@@ -33,7 +33,29 @@ function httpStatusCategory(status) {
   return "httpUnknown";
 }
 
-export function buildSafePreviewDiagnosticReport({ previews = [], networkState = {}, workspaceLoaded = false, processing = false, capturedAt = new Date() } = {}) {
+// Every key is a fixed internal category; never enumerate server-provided
+// arbitrary keys in a user-copyable report.
+const SAFE_SERVER_TIMINGS = [
+  'http_total', 'http_cooldown', 'http_image_queue', 'http_global_queue',
+  'http_host_queue', 'http_start_pace', 'http_headers', 'http_body',
+  'http_body_budget', 'browser_queue', 'browser_attempt', 'browser_launch',
+  'browser_debugger', 'browser_navigation', 'browser_poster_wait',
+  'browser_legacy', 'preview_total'
+];
+const SAFE_SERVER_COUNTERS = [
+  'http_requests', 'http_timeouts', 'http_429_503', 'browser_started',
+  'browser_success', 'browser_no_poster', 'browser_failed',
+  'image_proxy_success', 'image_proxy_failure'
+];
+const SAFE_CLIENT_TIMINGS = ['image_loaded', 'image_failed', 'browser_queue_wait', 'initial_queue_wait'];
+function safeInt(value) { return Number.isFinite(value) ? Math.max(0, Math.min(600000000, Math.round(value))) : 0; }
+function safeQuantile(value) { return value === '>300000' ? '>300000' : String(safeInt(value)); }
+function numericPercentiles(values) {
+  const n = values.filter((value) => Number.isFinite(value) && value >= 0).sort((a,b)=>a-b);
+  return { count: n.length, p50Ms: n.length ? Math.round(n[Math.ceil(n.length*0.5)-1]) : 0,
+    p95Ms: n.length ? Math.round(n[Math.ceil(n.length*0.95)-1]) : 0 };
+}
+export function buildSafePreviewDiagnosticReport({ previews = [], networkState = {}, workspaceLoaded = false, processing = false, capturedAt = new Date(), clientTiming = {} } = {}) {
   const methods = Object.fromEntries(METHODS.map((name) => [name, 0]));
   const failures = Object.fromEntries(FALLBACK_CATEGORIES.map((name) => [`fallbackFailure_${name}`, 0]));
   const stages = Object.fromEntries([...BROWSER_STAGES, 'unreported'].map((name) => [`fallbackStage_${name}`, 0]));
@@ -46,6 +68,7 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     verificationDetected: 0, sessionRecommended: 0, approvedSession: 0,
     http200NoThumb: 0, htmlBodyRead: 0, extraHtmlFetch: 0, interruptedByReload: 0 };
   let totalClientMs = 0, timed = 0;
+  const clientElapsed = [];
   for (const item of previews) {
     if (KEYS.includes(item.state)) counts[item.state]++;
     const hasImage = Boolean(item.image || item.images?.length);
@@ -72,11 +95,23 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     if (item.passiveBodyRead) counts.htmlBodyRead++;
     if (item.passiveBodyRetry) counts.extraHtmlFetch++;
     if (item.error === "Interrupted by app-tab reload; use Retry failed to resume.") counts.interruptedByReload++;
-    if (Number.isFinite(item.clientMs)) { totalClientMs += item.clientMs; timed++; }
+    if (Number.isFinite(item.clientMs)) { totalClientMs += item.clientMs; timed++; clientElapsed.push(item.clientMs); }
   }
   const dns = networkState?.dns || {}, http = networkState?.http || {}, traffic = networkState?.traffic || {};
+  const performanceData = networkState?.performance || {};
+  const percentiles = numericPercentiles(clientElapsed);
+  const timingLines = SAFE_SERVER_TIMINGS.flatMap((key) => {
+    const value = performanceData?.timings?.[key];
+    if (!value || !Number.isFinite(value.count) || value.count <= 0) return [];
+    return [`timing_${key}: n=${safeInt(value.count)} p50<=${safeQuantile(value.p50UpperMs)}ms p95<=${safeQuantile(value.p95UpperMs)}ms mean=${safeInt(value.meanMs)}ms max=${safeInt(value.maxMs)}ms`];
+  });
+  const counterLines = SAFE_SERVER_COUNTERS.map((key) => `perf_${key}: ${safeInt(performanceData?.counters?.[key])}`);
+  const clientTimingLines = SAFE_CLIENT_TIMINGS.map((key) => {
+    const value = clientTiming?.[key] || {};
+    return `clientTiming_${key}: n=${safeInt(value.count)} sampled=${safeInt(value.sampled)} p50=${safeInt(value.p50Ms)}ms p95=${safeInt(value.p95Ms)}ms`;
+  });
   return [
-    "Link Preview App v2.8.7 — privacy-safe diagnostic summary",
+    "Link Preview App v2.8.8 — privacy-safe diagnostic summary",
     `Capture time: ${capturedAt.toISOString()}`,
     `Workspace: ${workspaceLoaded ? "ready" : "restoring"}`,
     `Processing: ${processing ? "active" : "idle"}`,
@@ -88,6 +123,12 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     ...Object.entries(preflightStages).map(([name, value]) => `${name}: ${value}`),
     ...Object.entries(methods).map(([name, value]) => `method_${name}: ${value}`),
     `Mean preview response: ${timed ? Math.round(totalClientMs / timed) : 0} ms`,
+    `Preview client p50: ${percentiles.p50Ms} ms`,
+    `Preview client p95: ${percentiles.p95Ms} ms`,
+    ...timingLines,
+    ...counterLines,
+    ...clientTimingLines,
+    `Diagnostic timing scope: bucketed backend totals, last ${512} visible image samples; measurements persist only in Sandbox RAM.`,
     `DNS queued: ${Number(dns.queued) || 0}`,
     `DNS fresh/s: ${Number(dns.recentFreshLookupsPerSecond) || 0}`,
     `DNS errors: ${Number(dns.errors) || 0}`,

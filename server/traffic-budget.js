@@ -13,7 +13,7 @@ export class ByteRateBudget {
   }
   async take(rawBytes) {
     const bytes = Math.max(0, Number(rawBytes) || 0);
-    if (!bytes) return;
+    if (!bytes) return 0;
     const now = this.clock();
     const burstMs = this.burstBytes * 1000 / this.bytesPerSecond;
     const availableAt = Math.max(now - burstMs, this.nextAvailableAt);
@@ -23,6 +23,7 @@ export class ByteRateBudget {
     this.totalPacedBytes += bytes;
     this.totalWaitMs += delay;
     if (delay) await this.wait(delay);
+    return delay;
   }
   status() {
     return { bytesPerSecond: this.bytesPerSecond, burstBytes: this.burstBytes, totalPacedBytes: this.totalPacedBytes, totalWaitMs: Math.round(this.totalWaitMs) };

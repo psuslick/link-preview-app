@@ -343,6 +343,8 @@ async function killTree(child) {
 // ordinary cookie/privacy dialogs and suppress large media payload requests.
 // A missing DevTools interface falls back to the old DOM-dump method.
 async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
+  const launchStartedAt = performance.now();
+  const stageTimings = {};
   if (typeof WebSocket !== "function") return { ok: false, error: "websocket_api_unavailable", stage: "worker_start" };
   const portFile = path.join(profileDir, "DevToolsActivePort");
   await fs.rm(portFile, { force: true }).catch(() => {});
@@ -365,9 +367,18 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
       const candidate = Number(contents.split(/\r?\n/)[0]);
       if (Number.isInteger(candidate) && candidate > 1023 && candidate <= 65535) { port = candidate; break; }
     }
-    if (!port) return { ok: false, error: 'debugger_not_ready', stage: 'browser_launch' };
+    stageTimings.browser_launch = Math.round(performance.now() - launchStartedAt);
+    if (!port) return { ok: false, error: 'debugger_not_ready', stage: 'browser_launch', stageTimings };
     const result = await new Promise((resolve) => {
       let lastStage = 'worker_start';
+      let stageStartedAt = performance.now();
+      const recordStageDuration = () => {
+        const duration = Math.max(0, performance.now() - stageStartedAt);
+        if (['debugger_connect', 'navigation', 'poster_wait'].includes(lastStage)) {
+          stageTimings[lastStage] = Math.round((stageTimings[lastStage] || 0) + duration);
+        }
+        stageStartedAt = performance.now();
+      };
       worker = spawn(process.execPath, [
         "--experimental-websocket",
         path.join(path.dirname(fileURLToPath(import.meta.url)), "edge-headless-cdp.js"),
@@ -376,10 +387,17 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
       // The worker emits only a bounded set of fixed stage tokens, never content.
       let stageBuffer = '';
       worker.stderr.on('data', (chunk) => {
-        stageBuffer = (stageBuffer + chunk.toString('utf8')).slice(-256);
-        for (const line of stageBuffer.split(/\r?\n/)) {
+        // Parse *new complete lines only*: rescanning the buffer on every
+        // chunk otherwise double-counts stage transitions in timing metrics.
+        const pending = (stageBuffer + chunk.toString('utf8')).slice(-1024);
+        const lines = pending.split(/\r?\n/);
+        stageBuffer = (lines.pop() || '').slice(-128);
+        for (const line of lines) {
           const match = /^LP_STAGE:([a-z_]+)$/.exec(line.trim());
-          if (match && new Set(['worker_start','debugger_connect','target_attach','navigation','poster_wait','consent_interaction','manual_required','poster_detected','scan_complete']).has(match[1])) lastStage = match[1];
+          if (match && new Set(['worker_start','debugger_connect','target_attach','navigation','poster_wait','consent_interaction','manual_required','poster_detected','scan_complete']).has(match[1])) {
+            recordStageDuration();
+            lastStage = match[1];
+          }
         }
       });
       const chunks = [];
@@ -388,8 +406,9 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
       const finish = (answer) => {
         if (settled) return;
         settled = true;
+        recordStageDuration();
         clearTimeout(timer);
-        resolve(answer);
+        resolve({ ...answer, stageTimings: { ...stageTimings } });
       };
       const timer = setTimeout(() => { try { worker.kill(); } catch {} finish({ ok: false, error: "passive_browser_timeout", stage: lastStage }); }, EDGE_TIMEOUT_MS);
       worker.stdout.on("data", (chunk) => {
@@ -405,10 +424,10 @@ async function tryPassiveConsentBrowser(edgePath, profileDir, proxyPort) {
         catch { finish({ ok: false, error: "passive_browser_bad_output", stage: lastStage }); }
       });
     });
-    if (!result?.ok) return { ok: false, error: result?.error || "passive_browser_failed", stage: result?.stage || 'worker_start' };
+    if (!result?.ok) return { ok: false, error: result?.error || "passive_browser_failed", stage: result?.stage || 'worker_start', stageTimings: result?.stageTimings || stageTimings };
     const challenge = detectChallengePage(result.html);
     if (challenge) return { ok: false, error: "edge_challenge_page", challenge: true, challengeTitle: challenge.title, challengeProvider: challenge.provider, stage: result.stage };
-    return { ok: true, html: result.html, passiveConsent: true, stage: result.stage };
+    return { ok: true, html: result.html, passiveConsent: true, stage: result.stage, stageTimings: result.stageTimings || stageTimings };
   } finally {
     if (worker && worker.exitCode === null) { try { worker.kill(); } catch {} }
     await killTree(browser).catch(() => {});
@@ -471,6 +490,7 @@ async function run() {
       targetUrl
     ];
 
+    const legacyStartedAt = performance.now();
     const result = await new Promise((resolve) => {
       edge = spawn(edgePath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       const output = [];
@@ -530,7 +550,9 @@ async function run() {
         }
       });
     });
-    return { ...result, preflightError, preflightStage, networkBytes: proxy.traffic.downloadedBytes };
+    return { ...result, preflightError, preflightStage,
+      stageTimings: { ...(assisted?.stageTimings || {}), legacy_dump: Math.round(performance.now() - legacyStartedAt) },
+      networkBytes: proxy.traffic.downloadedBytes };
   } finally {
     await killTree(edge).catch(() => {});
     await proxy.close().catch(() => {});

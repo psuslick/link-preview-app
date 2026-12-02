@@ -22,6 +22,7 @@ import { headHasThumbnailMetadata, isGenericGateTitle, isManualVerificationPage,
 import { inlinePosterUrls } from "./script-poster-policy.js";
 import { passiveBrowserNeeded, outboundRequestSpacingMs, perHostRequestSpacingMs } from "./preview-runtime-policy.js";
 import { ByteRateBudget } from "./traffic-budget.js";
+import { AggregatePerformanceMetrics } from "./performance-metrics.js";
 
 const PORT = 3000;
 const USER_AGENT =
@@ -123,6 +124,7 @@ const bingSearchGate = new Semaphore(1);
 let nextOutboundStartAt = 0;
 const nextHostStartAt = new Map();
 const responseByteBudget = new ByteRateBudget({ bytesPerSecond: 512 * 1024, burstBytes: 1024 * 1024 });
+const performanceMetrics = new AggregatePerformanceMetrics();
 
 const aggregateTraffic = { totalBytes: 0, imageBytes: 0, browserBytes: 0, recent: [] };
 function trackResponseTraffic(byteCount, kind) {
@@ -165,7 +167,11 @@ async function paceOutboundStart(hostname = '') {
       if (timestamp < now - 60_000) nextHostStartAt.delete(key);
     }
   }
-  if (startAt > now) await new Promise((resolve) => setTimeout(resolve, startAt - now));
+  if (startAt > now) {
+    const waitStarted = performance.now();
+    await new Promise((resolve) => setTimeout(resolve, startAt - now));
+    performanceMetrics.observe('http_start_pace', performance.now() - waitStarted);
+  }
 }
 const hostSemaphores = new Map();
 const hostThrottleState = new Map();
@@ -515,7 +521,9 @@ function parseRetryAfter(value) {
 async function waitForHostCooldown(hostname) {
   const state = hostThrottleState.get(hostname);
   if (!state || state.until <= Date.now()) return;
+  const started = performance.now();
   await sleep(state.until - Date.now());
+  performanceMetrics.observe('http_cooldown', performance.now() - started);
 }
 
 function markHostThrottled(hostname, retryAfterHeader) {
@@ -641,6 +649,8 @@ async function readLimitedBody(body, maxBytes, stopAtHeadEnd = false) {
   let truncated = false;
   let asciiProbe = "";
   let endedAtHead = false;
+  const bodyStarted = performance.now();
+  let bandwidthWaitMs = 0;
 
   for await (const rawChunk of body) {
     const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
@@ -652,7 +662,7 @@ async function readLimitedBody(body, maxBytes, stopAtHeadEnd = false) {
     const used = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
     // Deliberately backpressure body reads instead of merely counting bytes
     // afterward; all ordinary backend response kinds share this RAM-only cap.
-    await responseByteBudget.take(used.length);
+    bandwidthWaitMs += (await responseByteBudget.take(used.length)) || 0;
     chunks.push(used);
     bytes += used.length;
 
@@ -678,6 +688,8 @@ async function readLimitedBody(body, maxBytes, stopAtHeadEnd = false) {
   }
 
   if (truncated || endedAtHead) body.destroy?.();
+  performanceMetrics.observe('http_body', performance.now() - bodyStarted);
+  if (bandwidthWaitMs > 0) performanceMetrics.observe('http_body_budget', bandwidthWaitMs);
   return { buffer: Buffer.concat(chunks), bytes, truncated, headOnly: endedAtHead };
 }
 
@@ -707,7 +719,7 @@ function browserLikeHeaders(kind, extraHeaders = {}) {
   return headers;
 }
 
-async function fetchBounded(
+async function fetchBoundedUnmeasured(
   rawUrl,
   { kind = "html", timeoutMs = REQUEST_TIMEOUT_MS, headers = {}, retries = MAX_RETRIES } = {}
 ) {
@@ -721,9 +733,15 @@ async function fetchBounded(
 
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       await waitForHostCooldown(hostname);
+      let slotStarted = performance.now();
       const releaseImage = kind === "image" ? await imageNetwork.acquire() : null;
+      if (kind === 'image') performanceMetrics.observe('http_image_queue', performance.now() - slotStarted);
+      slotStarted = performance.now();
       const releaseGlobal = await globalNetwork.acquire();
+      performanceMetrics.observe('http_global_queue', performance.now() - slotStarted);
+      slotStarted = performance.now();
       const releaseHost = await getHostSemaphore(hostname).acquire();
+      performanceMetrics.observe('http_host_queue', performance.now() - slotStarted);
       const controller = new AbortController();
       let timer;
 
@@ -733,6 +751,7 @@ async function fetchBounded(
         // start times even if the browser tab is then closed or processing stops.
         await paceOutboundStart(hostname);
         timer = setTimeout(() => controller.abort(), timeoutMs);
+        const headersStarted = performance.now();
         const response = await fetch(currentUrl, {
           method: "GET",
           redirect: "manual",
@@ -740,6 +759,8 @@ async function fetchBounded(
           agent: agentFor,
           headers: browserLikeHeaders(kind, headers)
         });
+        performanceMetrics.observe('http_headers', performance.now() - headersStarted);
+        if (response.status === 429 || response.status === 503) performanceMetrics.count('http_429_503');
 
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           const location = response.headers.get("location");
@@ -798,6 +819,7 @@ async function fetchBounded(
         };
       } catch (error) {
         lastError = error;
+        if (error?.name === 'AbortError') performanceMetrics.count('http_timeouts');
         if (attempt >= retries || String(error?.message).includes("private_network")) {
           return {
             ok: false,
@@ -831,6 +853,15 @@ async function fetchBounded(
     bytes: 0,
     truncated: false
   };
+}
+
+// Aggregate timing is collected across all bounded requests, including image
+// proxy fetches and Finder requests; raw request identifiers are never recorded.
+async function fetchBounded(rawUrl, options = {}) {
+  const started = performance.now();
+  performanceMetrics.count('http_requests');
+  try { return await fetchBoundedUnmeasured(rawUrl, options); }
+  finally { performanceMetrics.observe('http_total', performance.now() - started); }
 }
 
 function resolveUrl(value, baseUrl) {
@@ -1476,11 +1507,18 @@ async function renderMetadataWithEdge(targetUrl) {
     return { ok: false, error: "edge_challenge_circuit_open", challenge: true };
   }
 
+  const browserQueuedAt = performance.now();
   const release = await browserFallback.acquire();
+  performanceMetrics.observe('browser_queue', performance.now() - browserQueuedAt);
+  const browserStartedAt = performance.now();
+  performanceMetrics.count('browser_started');
   try {
     const activeLiveSession = authorizationLiveSessionFor(targetUrl);
     if (activeLiveSession) {
       const liveResult = await renderMetadataFromAuthorizedSession(targetUrl, activeLiveSession.debugPort);
+      performanceMetrics.count(liveResult.ok
+        ? (liveResult.metadata?.image || liveResult.metadata?.images?.length ? 'browser_success' : 'browser_no_poster')
+        : 'browser_failed');
       if (liveResult.ok || liveResult.challenge) return liveResult;
       // Do not start another Edge instance with the same profile while the visible
       // authorization window owns it. Return a useful transient error instead.
@@ -1575,7 +1613,12 @@ async function renderMetadataWithEdge(targetUrl) {
               challenge: Boolean(parsed.challenge),
               challengeTitle: parsed.challengeTitle || null,
               challengeProvider: parsed.challengeProvider || null,
-              stage: parsed.stage || null
+              stage: parsed.stage || null,
+              preflightError: parsed.preflightError || null,
+              preflightStage: parsed.preflightStage || null,
+              // Only fixed numeric stages are used by the RAM-only aggregator.
+              stageTimings: parsed.stageTimings || null,
+              networkBytes: Number(parsed.networkBytes) || 0
             });
             return;
           }
@@ -1592,13 +1635,26 @@ async function renderMetadataWithEdge(targetUrl) {
 
     // Count isolated browser-proxy traffic without retaining any request URL.
     trackResponseTraffic(helperResult.networkBytes || 0, "edge");
+    const phaseTimings = helperResult.stageTimings;
+    if (phaseTimings && typeof phaseTimings === 'object') {
+      const allowed = {
+        browser_launch: 'browser_launch', debugger_connect: 'browser_debugger',
+        navigation: 'browser_navigation', poster_wait: 'browser_poster_wait',
+        legacy_dump: 'browser_legacy'
+      };
+      for (const [stage, metricName] of Object.entries(allowed)) {
+        if (typeof phaseTimings[stage] === 'number') performanceMetrics.observe(metricName, phaseTimings[stage]);
+      }
+    }
     if (!helperResult.ok) {
+      performanceMetrics.count('browser_failed');
       if (helperResult.challenge) markChallengeCircuit(targetUrl);
       return helperResult;
     }
     const html = String(helperResult.html || "");
     if (!html.trim()) return { ok: false, error: "edge_empty_dom" };
     const metadata = extractHtmlMetadata(html, targetUrl);
+    performanceMetrics.count(metadata?.image || metadata?.images?.length ? 'browser_success' : 'browser_no_poster');
     return {
       ok: true,
       metadata,
@@ -1608,6 +1664,7 @@ async function renderMetadataWithEdge(targetUrl) {
       diagnostic: helperResult.diagnostic || null
     };
   } finally {
+    performanceMetrics.observe('browser_attempt', performance.now() - browserStartedAt);
     release();
   }
 }
@@ -3420,6 +3477,7 @@ app.get("/api/network-status", (_req, res) => {
     ok: true,
     dns: dnsGovernor.status(),
     traffic: trafficSnapshot(),
+    performance: performanceMetrics.snapshot(),
     http: {
       active: globalNetwork.active,
       queued: globalNetwork.waiters.length,
@@ -3434,7 +3492,7 @@ app.get("/api/network-status", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
-    version: "2.8.7",
+    version: "2.8.8",
     limits: {
       globalNetwork: GLOBAL_NETWORK_LIMIT,
       perHostNetwork: PER_HOST_NETWORK_LIMIT,
@@ -3478,8 +3536,13 @@ async function previewHandler(req, res) {
     const allowBrowserFallback = privacy.browserFallback &&
       (req.method === "POST" ? req.body?.allowBrowserFallback !== false : req.query.browser !== "0");
     const forceReachability = req.method === "POST" ? req.body?.forceReachability === true : req.query.force === "1";
-    const preview = await createPreview(targetUrl.trim(), { allowBrowserFallback, forceReachability });
-    return res.json(preview);
+    const started = performance.now();
+    try {
+      const preview = await createPreview(targetUrl.trim(), { allowBrowserFallback, forceReachability });
+      return res.json(preview);
+    } finally {
+      performanceMetrics.observe('preview_total', performance.now() - started);
+    }
   } catch (error) {
     const message = error?.message || "preview_failed";
     const clientError = [
@@ -3503,20 +3566,29 @@ app.get("/api/image", async (req, res) => {
     if (sourceUrl) validateUrl(sourceUrl);
     const result = await fetchImageWithStrategies(imageUrl, sourceUrl);
     if (!result?.ok) {
+      performanceMetrics.count('image_proxy_failure');
       res.setHeader("X-Preview-Image-Strategy", result?.strategy || "none");
       return res.status(502).send(result?.error || `upstream_image_status_${result?.status || 0}`);
     }
-    if (result.truncated) return res.status(413).send("image_too_large");
+    if (result.truncated) {
+      performanceMetrics.count('image_proxy_failure');
+      return res.status(413).send("image_too_large");
+    }
 
     const contentType = sniffImageContentType(result.buffer, result.contentType);
-    if (!contentType) return res.status(415).send("not_an_image");
+    if (!contentType) {
+      performanceMetrics.count('image_proxy_failure');
+      return res.status(415).send("not_an_image");
+    }
 
+    performanceMetrics.count('image_proxy_success');
     res.setHeader("Content-Type", contentType);
     res.setHeader("Cache-Control", "private, max-age=1800");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Preview-Image-Strategy", result.strategy || "unknown");
     return res.send(result.buffer);
   } catch (error) {
+    performanceMetrics.count('image_proxy_failure');
     return res.status(400).send(error?.message || "image_fetch_failed");
   }
 });
@@ -3649,7 +3721,7 @@ app.get("/api/preview", previewHandler);
 app.post("/api/preview", previewHandler);
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Video preview engine v2.8.7 listening on http://127.0.0.1:${PORT}`);
+  console.log(`Video preview engine v2.8.8 listening on http://127.0.0.1:${PORT}`);
   console.log(`Network limits: ${GLOBAL_NETWORK_LIMIT} global / ${PER_HOST_NETWORK_LIMIT} per host.`);
   console.log(`DNS governor: ${DNS_BASE_RATE_PER_SECOND}/s base, ${DNS_MAX_RATE_PER_SECOND}/s max, burst ${DNS_BURST}, ${DNS_CACHE_TTL_MS / 1000}s validated cache.`);
   console.log(`Edge fallback: ${BROWSER_FALLBACK_LIMIT} isolated helper worker; helper proxy limit ${BROWSER_PROXY_NETWORK_LIMIT}.`);

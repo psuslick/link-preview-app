@@ -1326,3 +1326,11 @@ button:disabled { opacity: 0.42; cursor: default; }
 .preview-visibility-switch input { accent-color: #5f94df; width: 17px; height: 17px; cursor: pointer; }
 .preview-visibility-count { color: #9fb8da; font-size: 0.79rem; font-variant-numeric: tabular-nums; }
 .preview-visibility-toolbar small { color: #8998ab; font-size: 0.73rem; }
+
+/* v2.8.8: compact, aggregate-only pipeline performance breakdown. */
+.session-telemetry .pipeline-summary { grid-column: 1 / -1; border-top: 1px solid #263245; padding-top: 9px; }
+.pipeline-summary > strong { display: block; font-size: .8rem; }
+.pipeline-summary > small { display: block; color: #8f9cac; font-size: .72rem; margin: 4px 0 7px; }
+.pipeline-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.pipeline-metrics span { border: 1px solid #263245; border-radius: 6px; padding: 6px 8px; font-size: .7rem; }
+.pipeline-metrics b { display: block; margin-top: 3px; font-size: .85rem; }
