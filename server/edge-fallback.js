@@ -12,9 +12,9 @@ import { shouldTryLegacyDomDump } from "./preview-browser-policy.js";
 import { isBlockedAddress as isNonPublicAddress } from "./public-network-policy.js";
 
 const targetUrl = process.argv[2];
-const EDGE_TIMEOUT_MS = Math.max(4000, Number(process.argv[3]) || 7000);
-const GLOBAL_LIMIT = Math.max(1, Number(process.argv[4]) || 8);
-const PER_HOST_LIMIT = Math.max(1, Number(process.argv[5]) || 4);
+const EDGE_TIMEOUT_MS = Math.max(4000, Number(process.argv[3]) || 15000);
+const GLOBAL_LIMIT = Math.max(1, Number(process.argv[4]) || 2);
+const PER_HOST_LIMIT = Math.max(1, Number(process.argv[5]) || 2);
 const DOM_LIMIT_BYTES = Math.max(256 * 1024, Number(process.argv[6]) || 2 * 1024 * 1024);
 const HTTP_RESOURCE_LIMIT_BYTES = 4 * 1024 * 1024;
 // An isolated helper handles just one page. Bound cumulative encrypted and
@@ -560,9 +560,14 @@ async function run() {
   }
 }
 
-try {
-  const result = await run();
-  process.stdout.write(JSON.stringify(result));
-} catch (error) {
-  process.stdout.write(JSON.stringify({ ok: false, error: error?.message || "edge_helper_failed" }));
+// This module also supplies the same bounded proxy to the optional reusable
+// browser. Importing it must never start an unsolicited preview process.
+export { startSafetyProxy, findEdgeExecutable, killTree, validateUrl };
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const result = await run();
+    process.stdout.write(JSON.stringify(result));
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ ok: false, error: error?.message || "edge_helper_failed" }));
+  }
 }

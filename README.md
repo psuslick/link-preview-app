@@ -1,4 +1,4 @@
-# Link Preview App — complete v2.8.9 source tree
+# Link Preview App — complete v2.9.0 source tree
 
 This is the **complete application source tree**, assembled from the supplied
 `link-preview-app.zip` and the v2.7.6 source, followed by the v2.7.7, v2.7.8 and v2.7.9 preview improvements, v2.8.0 workspace recovery, and v2.8.1 full same-site recovery. The Git history (`.git/`) and
@@ -56,6 +56,27 @@ link lists in this repository or in the host-mapped payload. The app does not
 integrate with HA/Kuma. The launcher allows clipboard redirection because the
 user's workflow involves copying links; it is an intentional host/Sandbox
 interaction.
+
+## v2.9.0 — selectable thumbnail extraction method
+
+A new two-position selector lets you keep **Fast / HTTP-first** (the existing,
+conservative default) or opt into **Browser-first** for dynamic player posters.
+Browser-first lazily starts one reusable Sandbox Edge worker, inspects pages
+sequentially with the existing local safety proxy, and uses the HTTP pipeline
+when that browser inspection yields no poster. It automatically closes idle
+browser processes and limits each browser lifetime to 40 pages.
+
+The choice survives app-tab reloads via the Sandbox RAM-only workspace and is
+recorded per completed preview for fixed-category aggregate comparison.
+Switching methods by itself never restarts an import. A user-triggered **Reprocess
+next 20 missing with selected method** action allows a bounded comparison without
+reimporting URLs. Known-dead links are excluded from that action.
+
+The new mode does **not** move import queue ownership out of the frontend: tab
+reloads still require explicit Resume for unstarted work. Both choices retain
+DNS/HTTP limits, memory-only diagnostics and the existing interactive-site
+boundaries. No eligibility, identity or challenge step is silently completed.
+See [v2.9.0 build notes](docs/releases/BUILD-STATUS-v2.9.0.md).
 
 ## v2.8.9 — faster failure handling and resumable interrupted work
 

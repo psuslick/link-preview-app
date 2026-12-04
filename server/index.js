@@ -16,6 +16,7 @@ import { DnsGovernor } from "./dns-governor.js";
 import { isBlockedAddress } from "./public-network-policy.js";
 import { checkLocalApiAccess } from "./local-api-access.js";
 import { WorkspaceRamStore } from "./workspace-ram-store.js";
+import { persistentEdgeSession } from "./persistent-edge-session.js";
 import { imageRefererStrategies } from "./image-referer-policy.js";
 import { evaluateCandidateEvidence, isDistinctMediaIdentity, distinctiveTitleTokens } from "./finder-relevance.js";
 import { headHasThumbnailMetadata, isGenericGateTitle, isManualVerificationPage, shouldFetchFullHtml } from "./preview-pass-policy.js";
@@ -1688,10 +1689,53 @@ async function renderMetadataWithEdge(targetUrl) {
   }
 }
 
-async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachability = false } = {}) {
+async function renderMetadataWithPersistentEdge(targetUrl) {
+  // An already-approved, user-visible session takes precedence. The persistent
+  // unattended browser must never impersonate or overwrite its profile.
+  if (authorizationLiveSessionFor(targetUrl) || authorizationProfileFor(targetUrl)) {
+    return await renderMetadataWithEdge(targetUrl);
+  }
+  if (challengeCircuitFor(targetUrl)) return { ok: false, error: "edge_challenge_circuit_open", challenge: true };
+  const queuedAt = performance.now();
+  const release = await browserFallback.acquire();
+  performanceMetrics.observe('browser_queue', performance.now() - queuedAt);
+  performanceMetrics.count('browser_started');
+  const started = performance.now();
+  try {
+    const result = await persistentEdgeSession.inspect(targetUrl);
+    trackResponseTraffic(result.networkBytes || 0, 'edge');
+    if (!result.ok) {
+      performanceMetrics.count('browser_failed');
+      return result;
+    }
+    const html = String(result.html || '');
+    const challenge = detectChallengePage(html);
+    if (challenge) {
+      markChallengeCircuit(targetUrl);
+      performanceMetrics.count('browser_failed');
+      return { ok: false, error: 'edge_challenge_page', challenge: true, stage: result.stage };
+    }
+    const metadata = extractHtmlMetadata(html, targetUrl);
+    performanceMetrics.count(metadata?.image || metadata?.images?.length ? 'browser_success' : 'browser_no_poster');
+    return {
+      ok: true, metadata,
+      mediaSignals: extractMediaDiscoverySignals(html, targetUrl),
+      bytes: Buffer.byteLength(html),
+      stage: result.stage,
+      manualRequired: Boolean(result.manualRequired)
+    };
+  } finally {
+    performanceMetrics.observe('browser_attempt', performance.now() - started);
+    release();
+  }
+}
+
+async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachability = false, previewMode = "http-first" } = {}) {
   const started = Date.now();
   const targetUrl = validateUrl(rawUrl).toString();
-  const cacheKey = normalizeCacheKey(targetUrl);
+  // Mode-separated caches: switching the UI actually executes the selected
+  // extraction path instead of replaying a thumbnail from the other mode.
+  const cacheKey = (previewMode === "browser-first" ? "browser-first:" : "") + normalizeCacheKey(targetUrl);
   if (forceReachability) {
     clearReachabilityState(targetUrl);
     previewCache.delete(cacheKey);
@@ -1756,6 +1800,44 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
     return value;
   }
 
+  // Browser-first is opt-in, never launched in the HTTP-first mode. One
+  // reusable Sandbox Edge instance performs serialized DOM reads, using the
+  // existing protected local proxy and DNS/transfer limits. If it cannot
+  // produce a poster, continue with the original HTTP metadata path once.
+  const browserPreferred = previewMode === "browser-first" && allowBrowserFallback;
+  const earlyBrowser = browserPreferred
+    ? await renderMetadataWithPersistentEdge(targetUrl).catch(() => ({ ok: false, error: "persistent_browser_failed", stage: "browser_launch" }))
+    : null;
+  const earlyBrowserMetadata = earlyBrowser?.ok ? earlyBrowser.metadata : null;
+  if (earlyBrowserMetadata?.image) {
+    const images = uniqueUrls([earlyBrowserMetadata.images, earlyBrowserMetadata.image], targetUrl);
+    if (images.length) {
+      const value = {
+        url: targetUrl,
+        title: earlyBrowserMetadata.title || providerMetadata?.title || null,
+        description: earlyBrowserMetadata.description || providerMetadata?.description || null,
+        image: images[0], images,
+        provider: earlyBrowserMetadata.provider || providerMetadata?.provider || provider?.name || null,
+        durationSeconds: earlyBrowserMetadata.durationSeconds || providerMetadata?.durationSeconds || null,
+        method: "browser-first-rendered-metadata",
+        upstreamStatus: null,
+        bytesRead: earlyBrowser.bytes || 0,
+        elapsedMs: Date.now() - started,
+        cached: false, warning: null, browserFallback: true,
+        browserFallbackAttempted: true,
+        browserFallbackStage: earlyBrowser.stage || null,
+        browserFallbackError: null, needsBrowserFallback: false,
+        authorizedBrowserProfile: Boolean(authorizationProfileFor(targetUrl)),
+        authorizedBrowserSession: Boolean(authorizationLiveSessionFor(targetUrl)),
+        siteSessionRecommended: false,
+        extractorStats: null,
+        browserExtractorStats: earlyBrowserMetadata.extractorStats || null
+      };
+      cacheSet(cacheKey, value);
+      return value;
+    }
+  }
+
   const initialHostFetch = await fetchHostAwareInitialHtml(targetUrl, { forceReachability });
   if (initialHostFetch.deadState) {
     return deadHostPreview(targetUrl, started, initialHostFetch.deadState, { skipped: !initialHostFetch.htmlResult });
@@ -1813,6 +1895,7 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
     extractorStats: null
   };
 
+  if (earlyBrowserMetadata) metadata = mergeMetadata(earlyBrowserMetadata, metadata, htmlResult.finalUrl || targetUrl);
   metadata = mergeMetadata(metadata, httpMetadata, htmlResult.finalUrl || targetUrl);
   metadata = mergeMetadata(metadata, providerMetadata, htmlResult.finalUrl || targetUrl);
   let discoveredOembedAttempted = false;
@@ -1827,12 +1910,12 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
   }
 
   let usedBrowserFallback = false;
-  let browserFallbackAttempted = false;
-  let browserError = null;
+  let browserFallbackAttempted = Boolean(earlyBrowser);
+  let browserError = earlyBrowser && !earlyBrowser.ok ? earlyBrowser.error : null;
   let browserDiagnostic = null;
-  let browserExtractorStats = null;
-  let browserChallenge = false;
-  let browserStage = null;
+  let browserExtractorStats = earlyBrowserMetadata?.extractorStats || null;
+  let browserChallenge = Boolean(earlyBrowser?.challenge);
+  let browserStage = earlyBrowser?.stage || null;
   let browserPreflightError = null;
   let browserPreflightStage = null;
 
@@ -1848,7 +1931,7 @@ async function createPreview(rawUrl, { allowBrowserFallback = true, forceReachab
     httpOk: htmlResult.ok,
     hasImage: Boolean(metadata.image)
   });
-  const shouldTryBrowser = allowBrowserFallback && needsBrowserFallback;
+  const shouldTryBrowser = allowBrowserFallback && needsBrowserFallback && !earlyBrowser;
 
   if (shouldTryBrowser) {
     browserFallbackAttempted = true;
@@ -3511,7 +3594,7 @@ app.get("/api/network-status", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   res.json({
     ok: true,
-    version: "2.8.9",
+    version: "2.9.0",
     limits: {
       globalNetwork: GLOBAL_NETWORK_LIMIT,
       perHostNetwork: PER_HOST_NETWORK_LIMIT,
@@ -3555,9 +3638,10 @@ async function previewHandler(req, res) {
     const allowBrowserFallback = privacy.browserFallback &&
       (req.method === "POST" ? req.body?.allowBrowserFallback !== false : req.query.browser !== "0");
     const forceReachability = req.method === "POST" ? req.body?.forceReachability === true : req.query.force === "1";
+    const previewMode = req.method === "POST" && req.body?.previewMode === "browser-first" ? "browser-first" : "http-first";
     const started = performance.now();
     try {
-      const preview = await createPreview(targetUrl.trim(), { allowBrowserFallback, forceReachability });
+      const preview = await createPreview(targetUrl.trim(), { allowBrowserFallback, forceReachability, previewMode });
       return res.json(preview);
     } finally {
       performanceMetrics.observe('preview_total', performance.now() - started);
@@ -3740,7 +3824,7 @@ app.get("/api/preview", previewHandler);
 app.post("/api/preview", previewHandler);
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Video preview engine v2.8.9 listening on http://127.0.0.1:${PORT}`);
+  console.log(`Video preview engine v2.9.0 listening on http://127.0.0.1:${PORT}`);
   console.log(`Network limits: ${GLOBAL_NETWORK_LIMIT} global / ${PER_HOST_NETWORK_LIMIT} per host.`);
   console.log(`DNS governor: ${DNS_BASE_RATE_PER_SECOND}/s base, ${DNS_MAX_RATE_PER_SECOND}/s max, burst ${DNS_BURST}, ${DNS_CACHE_TTL_MS / 1000}s validated cache.`);
   console.log(`Edge fallback: ${BROWSER_FALLBACK_LIMIT} isolated helper worker; helper proxy limit ${BROWSER_PROXY_NETWORK_LIMIT}.`);

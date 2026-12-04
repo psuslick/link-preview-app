@@ -55,7 +55,7 @@ function numericPercentiles(values) {
   return { count: n.length, p50Ms: n.length ? Math.round(n[Math.ceil(n.length*0.5)-1]) : 0,
     p95Ms: n.length ? Math.round(n[Math.ceil(n.length*0.95)-1]) : 0 };
 }
-export function buildSafePreviewDiagnosticReport({ previews = [], networkState = {}, workspaceLoaded = false, processing = false, capturedAt = new Date(), clientTiming = {} } = {}) {
+export function buildSafePreviewDiagnosticReport({ previews = [], networkState = {}, workspaceLoaded = false, processing = false, previewMode = "http-first", capturedAt = new Date(), clientTiming = {} } = {}) {
   const methods = Object.fromEntries(METHODS.map((name) => [name, 0]));
   const failures = Object.fromEntries(FALLBACK_CATEGORIES.map((name) => [`fallbackFailure_${name}`, 0]));
   const stages = Object.fromEntries([...BROWSER_STAGES, 'unreported'].map((name) => [`fallbackStage_${name}`, 0]));
@@ -117,11 +117,23 @@ export function buildSafePreviewDiagnosticReport({ previews = [], networkState =
     const value = clientTiming?.[key] || {};
     return `clientTiming_${key}: n=${safeInt(value.count)} sampled=${safeInt(value.sampled)} p50=${safeInt(value.p50Ms)}ms p95=${safeInt(value.p95Ms)}ms`;
   });
+  const modes = { httpFirst: { completed: 0, withImage: 0 }, browserFirst: { completed: 0, withImage: 0 } };
+  for (const item of previews) {
+    if (item.state !== "ready" && item.state !== "failed") continue;
+    const key = item.previewMode === "browser-first" ? "browserFirst" : "httpFirst";
+    modes[key].completed += 1;
+    if (item.image || item.images?.length) modes[key].withImage += 1;
+  }
   return [
-    "Link Preview App v2.8.9 — privacy-safe diagnostic summary",
+    "Link Preview App v2.9.0 — privacy-safe diagnostic summary",
     `Capture time: ${capturedAt.toISOString()}`,
     `Workspace: ${workspaceLoaded ? "ready" : "restoring"}`,
     `Processing: ${processing ? "active" : "idle"}`,
+    `Selected thumbnail method: ${previewMode === "browser-first" ? "browser-first" : "http-first"}`,
+    `Mode HTTP-first completed: ${modes.httpFirst.completed}`,
+    `Mode HTTP-first with candidate: ${modes.httpFirst.withImage}`,
+    `Mode browser-first completed: ${modes.browserFirst.completed}`,
+    `Mode browser-first with candidate: ${modes.browserFirst.withImage}`,
     ...Object.entries(counts).map(([name, value]) => `${name}: ${value}`),
     ...Object.entries(statuses).map(([name, value]) => `${name}: ${value}`),
     ...Object.entries(failures).map(([name, value]) => `${name}: ${value}`),

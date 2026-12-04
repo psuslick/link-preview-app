@@ -1334,3 +1334,17 @@ button:disabled { opacity: 0.42; cursor: default; }
 .pipeline-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
 .pipeline-metrics span { border: 1px solid #263245; border-radius: 6px; padding: 6px 8px; font-size: .7rem; }
 .pipeline-metrics b { display: block; margin-top: 3px; font-size: .85rem; }
+
+/* v2.9.0: two selectable thumbnail aggregation paths */
+.preview-method-picker { margin: 16px 0 12px; padding: 14px; border: 1px solid #34445a; border-radius: 10px; background: #111b27; display: grid; gap: 10px; }
+.preview-method-copy { display: grid; gap: 4px; }
+.preview-method-copy strong { font-size: 0.95rem; }
+.preview-method-copy small, .method-note { color: #9aa9b9; line-height: 1.4; font-size: 0.76rem; }
+.preview-method-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.preview-method-options label { cursor: pointer; display: flex; align-items: flex-start; gap: 9px; padding: 10px; border: 1px solid #304155; border-radius: 8px; background: #131e2b; }
+.preview-method-options label.method-active { border-color: #6f9cc7; background: #17283b; }
+.preview-method-options input { margin: 3px 0 0; }
+.preview-method-options label:has(input:disabled) { opacity: .62; cursor: default; }
+.preview-method-options span { display: grid; gap: 5px; }
+.preview-method-options small { color: #9aa9b9; font-size: 0.73rem; line-height: 1.35; }
+@media (max-width: 720px) { .preview-method-options { grid-template-columns: 1fr; } }

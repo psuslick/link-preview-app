@@ -289,6 +289,9 @@ function App() {
   const [previews, setPreviews] = useState([]);
   // Display-only preference, saved in RAM-only workspace so tab reloads retain it.
   const [hideMissingThumbnails, setHideMissingThumbnails] = useState(false);
+  // Extraction method is a Sandbox-RAM setting, not a persisted browser setting.
+  // Switching affects new requests; already completed previews are left alone.
+  const [previewMode, setPreviewMode] = useState("http-first");
   // Failure of all image proxy candidates, memory-only and cleared when retried.
   const [exhaustedThumbnailKeys, setExhaustedThumbnailKeys] = useState({});
   const [selected, setSelected] = useState(() => new Set());
@@ -369,6 +372,7 @@ function App() {
         setSelected(new Set((state.selectedIds || []).filter((id) => restored.some((item) => item.id === id))));
         if (Array.isArray(state.excludedDomains)) setExcludedDomains(state.excludedDomains);
         if (typeof state.hideMissingThumbnails === "boolean") setHideMissingThumbnails(state.hideMissingThumbnails);
+        if (["http-first", "browser-first"].includes(state.previewMode)) setPreviewMode(state.previewMode);
         if (typeof state.inputText === "string") setInputText(state.inputText);
         if (typeof state.collectedTabText === "string") setCollectedTabText(state.collectedTabText);
         if (["previews", "dead", "finder"].includes(state.activeTab)) setActiveTab(state.activeTab);
@@ -387,7 +391,7 @@ function App() {
     if (!workspaceLoaded) return;
     const snapshot = {
       schema: 1, previews, finderJobs, selectedIds: [...selected], excludedDomains,
-      inputText, collectedTabText, activeTab, sessionTelemetry, hideMissingThumbnails
+      inputText, collectedTabText, activeTab, sessionTelemetry, hideMissingThumbnails, previewMode
     };
     latestWorkspaceSnapshotRef.current = snapshot;
     const timer = window.setTimeout(() => saveWorkspaceSnapshot(snapshot), WORKSPACE_SAVE_DELAY_MS);
@@ -396,7 +400,7 @@ function App() {
   // *entire* potentially 1000+ link workspace solely for a counter change.
   // The latest aggregate counters are still included whenever real workspace
   // state changes and triggers a normal RAM-only snapshot.
-  }, [workspaceLoaded, previews, finderJobs, selected, excludedDomains, inputText, collectedTabText, activeTab, hideMissingThumbnails]);
+  }, [workspaceLoaded, previews, finderJobs, selected, excludedDomains, inputText, collectedTabText, activeTab, hideMissingThumbnails, previewMode]);
 
   function saveWorkspaceSnapshot(snapshot) {
     if (!snapshot) return;
@@ -543,7 +547,7 @@ function App() {
   }
 
   async function copySafePreviewDiagnostics() {
-    const report = buildSafePreviewDiagnosticReport({ previews, networkState, workspaceLoaded, processing,
+    const report = buildSafePreviewDiagnosticReport({ previews, networkState, workspaceLoaded, processing, previewMode,
       clientTiming: clientTimingRef.current.snapshot() });
     try {
       await navigator.clipboard.writeText(report);
@@ -723,6 +727,7 @@ function App() {
 
   async function processItems(items, { forceReachability = false } = {}) {
     if (!items.length) return;
+    const effectiveMode = previewMode === "browser-first" && privacy.browserFallback ? "browser-first" : "http-first";
     stopRequestedRef.current = false;
     setProcessing(true);
     const siteSessionItems = [];
@@ -737,10 +742,11 @@ function App() {
         patchPreview(item.id, { state: "loading", error: null, method: "edge-fallback-queued" });
         const result = await fetchPreview(item.url, {
           allowBrowserFallback: true, privacy,
-          forceReachability: forceReachability && Boolean(item.deadLink)
+          forceReachability: forceReachability && Boolean(item.deadLink),
+          previewMode: "http-first"
         });
         patchPreview(item.id, {
-          ...result, browserFallbackQueued: false,
+          ...result, previewMode: "http-first", browserFallbackQueued: false,
           state: result.clientOk ? "ready" : "failed",
           error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
         });
@@ -769,18 +775,20 @@ function App() {
         clientTimingRef.current.observe('initial_queue_wait', Date.now() - batchQueuedAt);
         patchPreview(item.id, { state: "loading", error: null, interruptedByReload: false });
         const result = await fetchPreview(item.url, {
-          allowBrowserFallback: false, privacy,
-          forceReachability: forceReachability && Boolean(item.deadLink)
+          allowBrowserFallback: effectiveMode === "browser-first" && privacy.browserFallback, privacy,
+          forceReachability: forceReachability && Boolean(item.deadLink),
+          previewMode: effectiveMode
         });
         patchPreview(item.id, {
           ...result,
-          browserFallbackQueued: Boolean(result.clientOk && result.needsBrowserFallback && privacy.browserFallback),
+          previewMode: effectiveMode,
+          browserFallbackQueued: Boolean(result.clientOk && result.needsBrowserFallback && effectiveMode === "http-first" && privacy.browserFallback),
           state: result.clientOk ? "ready" : "failed",
           error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
         });
-        if (result.clientOk && result.needsBrowserFallback && privacy.browserFallback && !stopRequestedRef.current) recovery.add({ ...item, recoveryQueuedAt: Date.now() });
+        if (result.clientOk && result.needsBrowserFallback && effectiveMode === "http-first" && privacy.browserFallback && !stopRequestedRef.current) recovery.add({ ...item, recoveryQueuedAt: Date.now() });
         else if (result.clientOk && needsAuthorizedSiteRetry(result)) siteSessionItems.push({ ...item, ...result });
-      }, CLIENT_CONCURRENCY, () => stopRequestedRef.current);
+      }, effectiveMode === "browser-first" ? 1 : CLIENT_CONCURRENCY, () => stopRequestedRef.current);
     } finally {
       recovery.finishAdding();
       try { await recoveryWorker; } finally {
@@ -802,9 +810,10 @@ function App() {
 
   async function processSinglePreview(item, extraPatch = {}, { forceReachability = false } = {}) {
     patchPreview(item.id, { state: "loading", error: null, method: "retrying", ...extraPatch });
-    const result = await fetchPreview(item.url, { allowBrowserFallback: privacy.browserFallback, privacy, forceReachability });
+    const effectiveMode = previewMode === "browser-first" && privacy.browserFallback ? "browser-first" : "http-first";
+    const result = await fetchPreview(item.url, { allowBrowserFallback: privacy.browserFallback, privacy, forceReachability, previewMode: effectiveMode });
     patchPreview(item.id, {
-      ...result,
+      ...result, previewMode: effectiveMode,
       state: result.clientOk ? "ready" : "failed",
       error: result.clientOk ? result.error || null : result.error || `HTTP ${result.clientStatus}`
     });
@@ -878,6 +887,19 @@ function App() {
   async function retryFailed() {
     if (processing) return;
     await processItems(visiblePreviews.filter((item) => item.state === "failed" || item.deadLink), { forceReachability: true });
+  }
+
+  async function reprocessMissingInSelectedMode() {
+    if (processing || (previewMode === "browser-first" && !privacy.browserFallback)) return;
+    // Bounded, explicit comparison: never silently restart the entire list or
+    // recheck known-dead sources. The mode used is stored on each result.
+    const candidates = previews.filter((item) =>
+      ["ready", "failed"].includes(item.state) &&
+      !item.image && !item.images?.length &&
+      !item.deadLink && !item.deadHost &&
+      item.previewMode !== previewMode
+    ).slice(0, 20);
+    if (candidates.length) await processItems(candidates);
   }
 
   async function recheckDeadPreview(preview) {
@@ -1248,6 +1270,24 @@ function App() {
             {tabCollectorStatus && <small>{tabCollectorStatus}</small>}
           </div>
         </div>
+        <div className="preview-method-picker" role="group" aria-label="Thumbnail extraction method">
+          <div className="preview-method-copy">
+            <strong>Thumbnail extraction method</strong>
+            <small>Choose how new or retried links are inspected. Completed previews stay unchanged. Both methods use the same bounded network rules.</small>
+          </div>
+          <div className="preview-method-options">
+            <label className={previewMode === "http-first" ? "method-active" : ""}>
+              <input type="radio" name="previewMode" value="http-first" checked={previewMode === "http-first"} disabled={processing} onChange={() => setPreviewMode("http-first")} />
+              <span><b>Fast / HTTP-first</b><small>Existing lightweight metadata path with bounded browser recovery.</small></span>
+            </label>
+            <label className={previewMode === "browser-first" ? "method-active" : ""}>
+              <input type="radio" name="previewMode" value="browser-first" checked={previewMode === "browser-first"} disabled={processing || !privacy.browserFallback} onChange={() => setPreviewMode("browser-first")} />
+              <span><b>Browser-first</b><small>One reusable Sandbox Edge browser scans dynamic posters first, then falls back to HTTP. May be slower.</small></span>
+            </label>
+          </div>
+          {previewMode === "browser-first" && <small className="method-note">Persistent Edge browsing stays Sandbox-local, uses a disposable profile, and never automatically completes a required personal verification step.</small>}
+          {!privacy.browserFallback && <small className="method-note">Enable Edge browser fallback under Privacy &amp; network activity to use browser-first mode. New requests use HTTP-first while disabled.</small>}
+        </div>
         <form onSubmit={handleSubmit} className="input-form">
           <textarea placeholder="Paste video URLs here — one per line or separated by whitespace…" value={inputText} onChange={(event) => setInputText(event.target.value)} className="multi-input" disabled={processing} />
           <button type="submit" className="primary-button" disabled={processing || !inputText.trim()}>{processing ? "Processing…" : "Create previews"}</button>
@@ -1419,6 +1459,7 @@ function App() {
                   <button type="button" onClick={queueSelectedVersionSearches} disabled={!selected.size || !finderSearchEnabled} title={finderSearchEnabled ? "Queue selected videos for independent background version searches" : "Enable a search engine and finder query signal in Privacy & network activity"}>Queue version search{selected.size > 1 ? ` (${selected.size})` : ""}</button>
                   <button type="button" onClick={removeSelected} disabled={!selected.size || processing}>Remove selected</button>
                   {visibleStats.failed > 0 && <button type="button" onClick={retryFailed} disabled={processing}>Retry failed</button>}
+                  <button type="button" onClick={reprocessMissingInSelectedMode} disabled={processing || (previewMode === "browser-first" && !privacy.browserFallback) || !previews.some((item) => ["ready", "failed"].includes(item.state) && !item.image && !item.images?.length && !item.deadLink && !item.deadHost && item.previewMode !== previewMode)} title="User-initiated only: test up to 20 unresolved, non-dead links that have not yet been tried using the selected method. Uses the normal network limits.">Reprocess next 20 missing with selected method</button>
                   <button type="button" onClick={clearAll} disabled={processing} title="Clears every link in the current workspace, including links hidden by the thumbnail filter">Clear all links</button>
                 </div>
               </section>
@@ -1467,6 +1508,7 @@ function App() {
                           {duration && <span className="duration-badge">{duration}</span>}
                           {preview.alternateRelation && <span className="alternate-source-badge">{preview.alternateRelation}</span>}
                           {preview.method && <span className="method-badge">{preview.method}</span>}
+                          {preview.previewMode && <span className="method-badge" title="Extraction mode selected when this link was processed">{preview.previewMode === "browser-first" ? "Browser-first" : "HTTP-first"}</span>}
                         </div>
                         <h2>{preview.title || (preview.state === "failed" ? "Preview failed" : "Video preview")}</h2>
                         {preview.description && <p>{preview.description}</p>}
